@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"flowcloud-openwrt/internal/uci"
+	"flowcloud-openwrt/internal/zapret"
 )
 
 const (
@@ -52,6 +53,8 @@ type Settings struct {
 	UpdateInterval     time.Duration
 	SourceInterfaces   []string
 	RouteRouterTraffic bool
+	UnmatchedTunnel    string
+	UnmatchedBackups   []string
 	MinSetTimeout      time.Duration
 	LogLevel           string
 }
@@ -79,6 +82,9 @@ type Tunnel struct {
 	AvoidColos []string
 	// AWG3 enables the AmneziaWG 3 client parameters on a WARP tunnel.
 	AWG3 bool
+	// Masque enables MASQUE H3/H2 fallback when AmneziaWG is unavailable or
+	// blocked (requires /dev/net/tun / kmod-tun).
+	Masque bool
 	// Country is an Opera tunnel's exit region (EU, AM or AS); Via names the
 	// WARP tunnel that carries its connections to Opera ("" picks the first
 	// enabled one).
@@ -121,6 +127,8 @@ type Config struct {
 	Settings Settings
 	Tunnels  []*Tunnel
 	Sections []*Section
+	// Unmatched is the ordered list of enabled tunnels for remaining LAN flows.
+	Unmatched []*Tunnel
 }
 
 // Tunnel returns the tunnel with this name or nil.
@@ -158,7 +166,11 @@ func FromUCI(sections []*uci.Section) (*Config, error) {
 				return nil, err
 			}
 		case "section":
-			config.Sections = append(config.Sections, readSection(section))
+			parsed, err := readSection(section)
+			if err != nil {
+				return nil, err
+			}
+			config.Sections = append(config.Sections, parsed)
 		}
 	}
 	if len(config.Tunnels) > MaxTunnels {
@@ -172,10 +184,29 @@ func FromUCI(sections []*uci.Section) (*Config, error) {
 		}
 		devices[tunnel.Device] = tunnel.Name
 	}
+	if primary := config.Settings.UnmatchedTunnel; primary != "" {
+		primaryTunnel := config.Tunnel(primary)
+		if primaryTunnel == nil || primaryTunnel.Type == TunnelOpera {
+			return nil, fmt.Errorf("settings: unmatched traffic needs an interface or WARP tunnel, got %q", primary)
+		}
+		seen := map[string]bool{}
+		if primaryTunnel.Enabled {
+			config.Unmatched = append(config.Unmatched, primaryTunnel)
+			seen[primary] = true
+		}
+		for _, name := range config.Settings.UnmatchedBackups {
+			t := config.Tunnel(name)
+			if t == nil || t.Type == TunnelOpera || !t.Enabled || seen[name] {
+				continue
+			}
+			config.Unmatched = append(config.Unmatched, t)
+			seen[name] = true
+		}
+	}
 	// An Opera tunnel reaches Opera through another tunnel: Opera's proxy
 	// addresses are blocked in Russia. By default the first enabled WARP one.
 	for _, tunnel := range config.Tunnels {
-		if tunnel.Type != TunnelOpera {
+		if tunnel.Type != TunnelOpera || !tunnel.Enabled {
 			continue
 		}
 		if tunnel.Via == "" {
@@ -190,8 +221,16 @@ func FromUCI(sections []*uci.Section) (*Config, error) {
 		if via == nil || via.Type == TunnelOpera {
 			return nil, fmt.Errorf("tunnel %s: needs a WARP or interface tunnel to reach Opera (option via)", tunnel.Name)
 		}
+		if !via.Enabled {
+			return nil, fmt.Errorf("tunnel %s: via tunnel %q is disabled", tunnel.Name, via.Name)
+		}
 	}
+	sectionNames := map[string]bool{}
 	for index, section := range config.Sections {
+		if sectionNames[section.Name] {
+			return nil, fmt.Errorf("duplicate section name %q", section.Name)
+		}
+		sectionNames[section.Name] = true
 		section.Index = index
 		if section.Action == ActionTunnel {
 			tunnel := config.Tunnel(section.Tunnel)
@@ -220,6 +259,8 @@ func defaultSettings() Settings {
 
 func readSettings(settings *Settings, section *uci.Section) error {
 	settings.Enabled = section.Bool("enabled", settings.Enabled)
+	settings.UnmatchedTunnel = section.Get("unmatched_tunnel", "")
+	settings.UnmatchedBackups = section.List("unmatched_backup")
 	settings.DNSListen = section.Get("dns_listen", settings.DNSListen)
 	if upstreams := section.List("dns_upstream"); len(upstreams) > 0 {
 		settings.DNSUpstreams = upstreams
@@ -258,6 +299,7 @@ func readTunnel(section *uci.Section) (*Tunnel, error) {
 		ProbeParallel:  0, // 0: chosen by the daemon from the router's RAM
 		FailClosed:     section.Bool("fail_closed", false),
 		AWG3:           section.Bool("awg3", true),
+		Masque:         section.Bool("masque", true),
 		HealthInterval: 15 * time.Second,
 		MaxPingMs:      300,
 		MaxLossPct:     30,
@@ -320,7 +362,7 @@ func readTunnel(section *uci.Section) (*Tunnel, error) {
 	default:
 		return nil, fmt.Errorf("tunnel %s: unknown type %q", tunnel.Name, tunnel.Type)
 	}
-	if !deviceName.MatchString(tunnel.Device) {
+	if !deviceName.MatchString(tunnel.Device) || tunnel.Device == "." || tunnel.Device == ".." {
 		return nil, fmt.Errorf("tunnel %s: invalid interface name %q", tunnel.Name, tunnel.Device)
 	}
 	if value := section.Get("probe_parallel", ""); value != "" {
@@ -354,7 +396,10 @@ func readTunnel(section *uci.Section) (*Tunnel, error) {
 	return tunnel, nil
 }
 
-func readSection(section *uci.Section) *Section {
+func readSection(section *uci.Section) (*Section, error) {
+	if !sectionName.MatchString(section.Name) {
+		return nil, fmt.Errorf("section name %q: use letters, digits and _ (1-32 chars)", section.Name)
+	}
 	result := &Section{
 		Name:              section.Name,
 		Enabled:           section.Bool("enabled", true),
@@ -374,7 +419,7 @@ func readSection(section *uci.Section) *Section {
 	result.Domains = domains
 	result.Subnets = subnets
 	result.InvalidUserEntries = append(invalidDomains, invalidSubnets...)
-	return result
+	return result, nil
 }
 
 var domainLabel = regexp.MustCompile(`^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?$`)
@@ -471,6 +516,52 @@ func ParseSubnets(text string) ([]netip.Prefix, []string) {
 	return subnets, invalid
 }
 
+var reservedV4Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/3"),
+}
+
+// IsPublicIPv4Prefix reports whether prefix covers only globally routable IPv4
+// addresses (excluding 0.0.0.0/0, loopback, RFC1918 LAN, link-local, multicast).
+func IsPublicIPv4Prefix(prefix netip.Prefix) bool {
+	if !prefix.Addr().Is4() || prefix.Bits() <= 0 {
+		return false
+	}
+	prefix = prefix.Masked()
+	for _, reserved := range reservedV4Prefixes {
+		if prefix.Overlaps(reserved) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParsePublicSubnets works like ParseSubnets but drops non-global/bogon prefixes
+// so a compromised or corrupted remote list cannot hijack router LAN or 0.0.0.0/0.
+func ParsePublicSubnets(text string) ([]netip.Prefix, []string) {
+	all, invalid := ParseSubnets(text)
+	var public []netip.Prefix
+	for _, prefix := range all {
+		if IsPublicIPv4Prefix(prefix) {
+			public = append(public, prefix)
+		} else {
+			invalid = append(invalid, prefix.String())
+		}
+	}
+	return public, invalid
+}
+
 func defaultZapret() Zapret {
 	return Zapret{
 		Enabled:       true,
@@ -487,25 +578,38 @@ func defaultZapret() Zapret {
 	}
 }
 
-func readZapret(zapret *Zapret, section *uci.Section) error {
-	zapret.Enabled = section.Bool("enabled", zapret.Enabled)
-	zapret.Binary = section.Get("binary", zapret.Binary)
-	zapret.LuaDir = section.Get("lua_dir", zapret.LuaDir)
-	zapret.Strategy = section.Get("strategy", zapret.Strategy)
-	zapret.CustomArgs = section.Get("custom_args", "")
+func readZapret(zapretCfg *Zapret, section *uci.Section) error {
+	zapretCfg.Enabled = section.Bool("enabled", zapretCfg.Enabled)
+	// Restrict binary and Lua library paths to the root-owned zapret2 directory
+	// so UCI writes through LuCI cannot execute arbitrary binaries or Lua scripts.
+	const allowedPrefix = "/usr/lib/flowcloud/zapret2/"
+	if binary := section.Get("binary", ""); binary != "" {
+		if !strings.HasPrefix(binary, allowedPrefix) || strings.Contains(binary, "..") {
+			return fmt.Errorf("zapret: binary must reside under %s", allowedPrefix)
+		}
+		zapretCfg.Binary = binary
+	}
+	if luaDir := section.Get("lua_dir", ""); luaDir != "" {
+		if !strings.HasPrefix(luaDir, allowedPrefix) || strings.Contains(luaDir, "..") {
+			return fmt.Errorf("zapret: lua_dir must reside under %s", allowedPrefix)
+		}
+		zapretCfg.LuaDir = luaDir
+	}
+	zapretCfg.Strategy = section.Get("strategy", zapretCfg.Strategy)
+	zapretCfg.CustomArgs = section.Get("custom_args", "")
 	if value := section.Get("queue", ""); value != "" {
 		queue, err := strconv.Atoi(value)
 		if err != nil || queue < 0 || queue > 65535 {
 			return fmt.Errorf("zapret: queue must be 0-65535")
 		}
-		zapret.Queue = queue
+		zapretCfg.Queue = queue
 	}
 	if value := section.Get("check_interval", ""); value != "" {
 		seconds, err := strconv.Atoi(value)
 		if err != nil || seconds < 60 || seconds > 86400 {
 			return fmt.Errorf("zapret: check_interval must be 60-86400 seconds")
 		}
-		zapret.CheckInterval = time.Duration(seconds) * time.Second
+		zapretCfg.CheckInterval = time.Duration(seconds) * time.Second
 	}
 	if urls := section.List("test_url"); len(urls) > 0 {
 		for _, url := range urls {
@@ -513,10 +617,15 @@ func readZapret(zapret *Zapret, section *uci.Section) error {
 				return fmt.Errorf("zapret: test URL %q must start with http:// or https://", url)
 			}
 		}
-		zapret.TestURLs = urls
+		zapretCfg.TestURLs = urls
 	}
-	if zapret.Strategy == "custom" && strings.TrimSpace(zapret.CustomArgs) == "" {
-		return fmt.Errorf("zapret: the custom strategy needs nfqws2 arguments")
+	if zapretCfg.Strategy == "custom" {
+		if strings.TrimSpace(zapretCfg.CustomArgs) == "" {
+			return fmt.Errorf("zapret: the custom strategy needs nfqws2 arguments")
+		}
+		if _, err := zapret.ParseCustomArgs(zapretCfg.CustomArgs); err != nil {
+			return fmt.Errorf("zapret: %w", err)
+		}
 	}
 	return nil
 }

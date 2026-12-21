@@ -1,6 +1,10 @@
 package daemon
 
-import "testing"
+import (
+	"testing"
+
+	"flowcloud-openwrt/internal/config"
+)
 
 func TestQualityWindow(t *testing.T) {
 	var window qualityWindow
@@ -44,5 +48,30 @@ func TestQualityLimits(t *testing.T) {
 	}
 	if !limits.better(80, 50, 300) {
 		t.Fatal("any working candidate must replace a lossy endpoint")
+	}
+}
+
+func TestUnmatchedFailover(t *testing.T) {
+	warp, awg, fin := &config.Tunnel{Index: 1}, &config.Tunnel{Index: 2}, &config.Tunnel{Index: 4}
+	order := []*config.Tunnel{awg, fin, warp}
+	status := []TunnelStatus{{State: "up", PingMs: 25}, {State: "up", PingMs: 35}, {State: "idle"}, {State: "up", PingMs: 42}}
+	if selectUnmatched(order, status) != awg {
+		t.Fatal("preferred tunnel lost to faster WARP")
+	}
+	status[1].PingMs = -1
+	if selectUnmatched(order, status) != fin {
+		t.Fatal("up interface with failed probe still selected")
+	}
+	status[3].State = "down"
+	if selectUnmatched(order, status) != warp {
+		t.Fatal("WARP fallback not used")
+	}
+	status[0].State = "selecting"
+	if selectUnmatched(order, status) != nil {
+		t.Fatal("no working tunnel")
+	}
+	status[1].PingMs = 35
+	if selectUnmatched(order, status) != awg {
+		t.Fatal("did not return to primary")
 	}
 }

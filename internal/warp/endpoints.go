@@ -211,11 +211,12 @@ const poolColosMax = 256
 // selection probes known-good pairs first. A nil cache is valid and stores
 // nothing.
 type endpointCache struct {
-	path    string
-	mutex   sync.Mutex
-	entries []cachedEndpoint
-	colos   map[string]string
-	now     func() time.Time
+	path      string
+	mutex     sync.Mutex
+	saveMutex sync.Mutex
+	entries   []cachedEndpoint
+	colos     map[string]string
+	now       func() time.Time
 }
 
 func poolKey(endpoint string) string {
@@ -237,7 +238,7 @@ func (c *endpointCache) poolColo(endpoint string) string {
 	return c.colos[poolKey(endpoint)]
 }
 
-// noteColo remembers where an endpoint's /24 exits.
+// noteColo remembers where an endpoint's /24 exits and updates matching entries.
 func (c *endpointCache) noteColo(endpoint, colo string) {
 	key := poolKey(endpoint)
 	if c == nil || key == "" || colo == "" {
@@ -252,24 +253,43 @@ func (c *endpointCache) noteColo(endpoint, colo string) {
 	if changed {
 		c.colos[key] = colo
 	}
+	for i := range c.entries {
+		if poolKey(c.entries[i].Endpoint) == key && c.entries[i].Colo != colo {
+			c.entries[i].Colo = colo
+			changed = true
+		}
+	}
 	c.mutex.Unlock()
 	if changed {
 		c.save()
 	}
 }
 
-// rememberSelection stores a winner with its location and site result.
+// rememberSelection stores a winner with its location and site result in one
+// locked update and one flash write.
 func (c *endpointCache) rememberSelection(selection Selection) {
 	if c == nil {
 		return
 	}
-	c.remember(warpCandidate{endpoint: selection.Endpoint, profile: selection.Profile, source: candidateSource(selection.Source)}, selection.RTT)
-	c.update(selection.Endpoint, func(entry *cachedEndpoint) bool {
-		entry.Colo = selection.Colo
-		entry.Sites = selection.SitesTotal > 0 && selection.SitesOK == selection.SitesTotal
-		return true
-	})
-	c.noteColo(selection.Endpoint, selection.Colo)
+	key := poolKey(selection.Endpoint)
+	sites := selection.SitesTotal > 0 && selection.SitesOK == selection.SitesTotal
+	c.mutex.Lock()
+	c.upsertLocked(warpCandidate{endpoint: selection.Endpoint, profile: selection.Profile, source: candidateSource(selection.Source)}, selection.RTT, selection.Colo, sites, true)
+	if key != "" && selection.Colo != "" {
+		if c.colos == nil {
+			c.colos = map[string]string{}
+		}
+		if _, known := c.colos[key]; known || len(c.colos) < poolColosMax {
+			c.colos[key] = selection.Colo
+		}
+		for i := range c.entries {
+			if poolKey(c.entries[i].Endpoint) == key {
+				c.entries[i].Colo = selection.Colo
+			}
+		}
+	}
+	c.mutex.Unlock()
+	c.save()
 }
 
 // SitesFailed records that the test URLs did not open through an endpoint
@@ -325,6 +345,9 @@ func (c *endpointCache) load() {
 		c.entries = append(c.entries, entry)
 	}
 	c.sortLocked()
+	if len(c.entries) > endpointCacheMax {
+		c.entries = c.entries[:endpointCacheMax]
+	}
 }
 
 // snapshot returns the entries, best first.
@@ -352,20 +375,24 @@ func (c *endpointCache) sortLocked() {
 	})
 }
 
-func (c *endpointCache) remember(candidate warpCandidate, latency time.Duration) {
-	if c == nil {
-		return
-	}
-	c.mutex.Lock()
+func (c *endpointCache) upsertLocked(candidate warpCandidate, latency time.Duration, colo string, sites, setMeta bool) {
 	entry := cachedEndpoint{
 		Endpoint:  candidate.endpoint,
 		Profile:   candidate.profile,
 		LatencyMs: latency.Milliseconds(),
 		OKAt:      c.now().Unix(),
 	}
+	if setMeta {
+		entry.Colo = colo
+		entry.Sites = sites
+	}
 	replaced := false
 	for index := range c.entries {
 		if c.entries[index].Endpoint == entry.Endpoint {
+			if !setMeta {
+				entry.Colo = c.entries[index].Colo
+				entry.Sites = c.entries[index].Sites
+			}
 			c.entries[index] = entry
 			replaced = true
 			break
@@ -378,6 +405,14 @@ func (c *endpointCache) remember(candidate warpCandidate, latency time.Duration)
 	if len(c.entries) > endpointCacheMax {
 		c.entries = c.entries[:endpointCacheMax]
 	}
+}
+
+func (c *endpointCache) remember(candidate warpCandidate, latency time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mutex.Lock()
+	c.upsertLocked(candidate, latency, "", false, false)
 	c.mutex.Unlock()
 	c.save()
 }
@@ -423,14 +458,34 @@ func (c *endpointCache) save() {
 	if c == nil || c.path == "" {
 		return
 	}
+	c.saveMutex.Lock()
+	defer c.saveMutex.Unlock()
 	c.mutex.Lock()
 	data, err := json.Marshal(endpointCacheFile{Version: endpointCacheVersion, Entries: c.entries, Colos: c.colos})
 	c.mutex.Unlock()
-	if err != nil || os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
+	dir := filepath.Dir(c.path)
+	if err != nil || os.MkdirAll(dir, 0o700) != nil {
 		return
 	}
-	temporary := c.path + ".tmp"
-	if os.WriteFile(temporary, data, 0o600) == nil {
-		_ = os.Rename(temporary, c.path)
+	tmpFile, err := os.CreateTemp(dir, ".cache-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, c.path); err != nil {
+		_ = os.Remove(tmpPath)
 	}
 }

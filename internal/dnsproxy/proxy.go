@@ -39,45 +39,98 @@ type Stats struct {
 }
 
 type Proxy struct {
-	Listen     string
-	Upstreams  []Upstream
-	StripAAAA  bool
-	MinTimeout time.Duration
-	Adder      interface {
+	Listen             string
+	Upstreams          []Upstream
+	StripAAAA          bool
+	StripUnmatchedAAAA bool
+	MinTimeout         time.Duration
+	Adder              interface {
 		Add([]nft.Element) error
 	}
 	Stats Stats
 	// Recent collects the hosts of watched sections.
 	Recent *Recent
 
-	state atomic.Pointer[State]
+	state    atomic.Pointer[State]
+	listenMu sync.Mutex
+	packet   net.PacketConn
+	listener net.Listener
 }
 
 // SetState replaces the matcher and routes.
 func (p *Proxy) SetState(state *State) { p.state.Store(state) }
 
-// Serve listens on UDP and TCP until ctx ends.
-func (p *Proxy) Serve(ctx context.Context) error {
+// Start binds the UDP and TCP listeners synchronously so callers can fail
+// before redirecting system DNS to this proxy.
+func (p *Proxy) Start() error {
+	p.listenMu.Lock()
+	defer p.listenMu.Unlock()
+	if p.packet != nil && p.listener != nil {
+		return nil
+	}
 	packet, err := net.ListenPacket("udp", p.Listen)
 	if err != nil {
 		return err
 	}
 	listener, err := net.Listen("tcp", p.Listen)
 	if err != nil {
-		packet.Close()
+		_ = packet.Close()
 		return err
 	}
-	go func() {
-		<-ctx.Done()
-		packet.Close()
-		listener.Close()
-	}()
+	p.packet = packet
+	p.listener = listener
+	return nil
+}
+
+// Close closes any bound listeners.
+func (p *Proxy) Close() {
+	p.listenMu.Lock()
+	packet, listener := p.packet, p.listener
+	p.packet, p.listener = nil, nil
+	p.listenMu.Unlock()
+	if packet != nil {
+		_ = packet.Close()
+	}
+	if listener != nil {
+		_ = listener.Close()
+	}
+}
+
+const (
+	maxUDPQueries = 128
+	maxTCPConns   = 64
+)
+
+var udpReadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 65535)
+		return &buf
+	},
+}
+
+// Serve listens on UDP and TCP until ctx ends.
+func (p *Proxy) Serve(ctx context.Context) error {
+	if err := p.Start(); err != nil {
+		return err
+	}
+	p.listenMu.Lock()
+	packet, listener := p.packet, p.listener
+	p.listenMu.Unlock()
+	defer p.Close()
+
+	stopClose := context.AfterFunc(ctx, func() {
+		p.Close()
+	})
+	defer stopClose()
+
 	var wait sync.WaitGroup
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
 		p.serveTCP(ctx, listener)
 	}()
+
+	udpSlots := make(chan struct{}, maxUDPQueries)
 	buffer := make([]byte, 65535)
 	for {
 		count, address, err := packet.ReadFrom(buffer)
@@ -89,15 +142,44 @@ func (p *Proxy) Serve(ctx context.Context) error {
 			continue
 		}
 		query := append([]byte(nil), buffer[:count]...)
-		go func() {
-			if response := p.Handle(ctx, query); response != nil {
-				_, _ = packet.WriteTo(response, address)
+		select {
+		case udpSlots <- struct{}{}:
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				defer func() { <-udpSlots }()
+				if response := p.Handle(ctx, query); response != nil {
+					_, _ = packet.WriteTo(response, address)
+				}
+			}()
+		default:
+			var parser dnsmessage.Parser
+			if header, err := parser.Start(query); err == nil {
+				p.Stats.Failures.Add(1)
+				if response := servfail(header, query); response != nil {
+					_, _ = packet.WriteTo(response, address)
+				}
 			}
-		}()
+		}
 	}
 }
 
 func (p *Proxy) serveTCP(ctx context.Context, listener net.Listener) {
+	var connMu sync.Mutex
+	active := map[net.Conn]struct{}{}
+	stopConns := context.AfterFunc(ctx, func() {
+		connMu.Lock()
+		for conn := range active {
+			_ = conn.Close()
+		}
+		connMu.Unlock()
+	})
+	defer stopConns()
+
+	tcpSlots := make(chan struct{}, maxTCPConns)
+	var wait sync.WaitGroup
+	defer wait.Wait()
+
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
@@ -106,16 +188,44 @@ func (p *Proxy) serveTCP(ctx context.Context, listener net.Listener) {
 			}
 			continue
 		}
-		go func() {
-			defer connection.Close()
+		select {
+		case tcpSlots <- struct{}{}:
+		default:
+			_ = connection.Close()
+			continue
+		}
+		connMu.Lock()
+		if ctx.Err() != nil {
+			connMu.Unlock()
+			_ = connection.Close()
+			<-tcpSlots
+			return
+		}
+		active[connection] = struct{}{}
+		connMu.Unlock()
+
+		wait.Add(1)
+		go func(conn net.Conn) {
+			defer wait.Done()
+			defer func() { <-tcpSlots }()
+			defer func() {
+				connMu.Lock()
+				delete(active, conn)
+				connMu.Unlock()
+				_ = conn.Close()
+			}()
+			var header [2]byte
 			for {
-				_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
-				header := make([]byte, 2)
-				if _, err := io.ReadFull(connection, header); err != nil {
+				_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+				if _, err := io.ReadFull(conn, header[:]); err != nil {
 					return
 				}
-				query := make([]byte, binary.BigEndian.Uint16(header))
-				if _, err := io.ReadFull(connection, query); err != nil {
+				length := binary.BigEndian.Uint16(header[:])
+				if length < 12 {
+					return
+				}
+				query := make([]byte, length)
+				if _, err := io.ReadFull(conn, query); err != nil {
 					return
 				}
 				response := p.Handle(ctx, query)
@@ -125,11 +235,11 @@ func (p *Proxy) serveTCP(ctx context.Context, listener net.Listener) {
 				frame := make([]byte, 2+len(response))
 				binary.BigEndian.PutUint16(frame, uint16(len(response)))
 				copy(frame[2:], response)
-				if _, err := connection.Write(frame); err != nil {
+				if _, err := conn.Write(frame); err != nil {
 					return
 				}
 			}
-		}()
+		}(connection)
 	}
 }
 
@@ -152,12 +262,15 @@ func (p *Proxy) Handle(ctx context.Context, query []byte) []byte {
 		section, matched = state.Matcher.Match(question.Name.String())
 	}
 	if !matched {
+		if p.StripUnmatchedAAAA && isBypassRecordType(question.Type) {
+			return emptyAnswer(header, question)
+		}
 		return p.forward(ctx, query, header)
 	}
 	p.Stats.Matched.Add(1)
-	if p.StripAAAA && question.Type == dnsmessage.TypeAAAA {
-		// Routing is IPv4: without an AAAA answer the client cannot bypass the
-		// tunnel over IPv6.
+	if p.StripAAAA && isBypassRecordType(question.Type) {
+		// Routing is IPv4: without AAAA/HTTPS/SVCB answers the client cannot
+		// bypass the tunnel over IPv6 or alternate endpoints.
 		return emptyAnswer(header, question)
 	}
 	response := p.forward(ctx, query, header)
@@ -170,6 +283,9 @@ func (p *Proxy) Handle(ctx context.Context, query []byte) []byte {
 	}
 	if state.Routes[section].Watch && p.Recent != nil {
 		p.Recent.note(question.Name.String(), addresses)
+	}
+	if p.Adder == nil {
+		return response
 	}
 	timeout := time.Duration(ttl) * time.Second
 	if timeout < p.MinTimeout {
@@ -188,19 +304,36 @@ func (p *Proxy) Handle(ctx context.Context, query []byte) []byte {
 	return response
 }
 
+func isBypassRecordType(qtype dnsmessage.Type) bool {
+	return qtype == dnsmessage.TypeAAAA || qtype == dnsmessage.Type(64) || qtype == dnsmessage.Type(65)
+}
+
 func (p *Proxy) forward(ctx context.Context, query []byte, header dnsmessage.Header) []byte {
 	var lastErr error
+	var fallback []byte
 	for _, upstream := range p.Upstreams {
 		exchangeContext, cancel := context.WithTimeout(ctx, 4*time.Second)
 		response, err := upstream.Exchange(exchangeContext, query)
 		cancel()
-		if err == nil && len(response) >= 12 && response[0] == query[0] && response[1] == query[1] {
-			return response
+		if err == nil && len(response) >= 12 && response[0] == query[0] && response[1] == query[1] && response[2]&0x80 != 0 {
+			rcode := dnsmessage.RCode(response[3] & 0x0f)
+			switch rcode {
+			case dnsmessage.RCodeServerFailure, dnsmessage.RCodeRefused, dnsmessage.RCodeFormatError, dnsmessage.RCodeNotImplemented:
+				if fallback == nil {
+					fallback = response
+				}
+				continue
+			default:
+				return response
+			}
 		}
 		if err == nil {
 			err = errors.New("mismatched answer")
 		}
 		lastErr = err
+	}
+	if fallback != nil {
+		return fallback
 	}
 	p.Stats.Failures.Add(1)
 	if lastErr != nil {
@@ -209,10 +342,17 @@ func (p *Proxy) forward(ctx context.Context, query []byte, header dnsmessage.Hea
 	return servfail(header, query)
 }
 
-// ipv4Answers returns the A records of a response and their smallest TTL.
+var (
+	cgnatPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+	linkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
+	multicastPrefix = netip.MustParsePrefix("224.0.0.0/3")
+)
+
+// ipv4Answers returns the A records of a successful response and their smallest TTL.
 func ipv4Answers(response []byte) ([]netip.Addr, uint32) {
 	var parser dnsmessage.Parser
-	if _, err := parser.Start(response); err != nil {
+	header, err := parser.Start(response)
+	if err != nil || header.RCode != dnsmessage.RCodeSuccess {
 		return nil, 0
 	}
 	if err := parser.SkipAllQuestions(); err != nil {
@@ -220,12 +360,13 @@ func ipv4Answers(response []byte) ([]netip.Addr, uint32) {
 	}
 	var addresses []netip.Addr
 	minTTL := uint32(0)
+	hasTTL := false
 	for {
-		header, err := parser.AnswerHeader()
+		answerHeader, err := parser.AnswerHeader()
 		if err != nil {
 			break
 		}
-		if header.Type != dnsmessage.TypeA {
+		if answerHeader.Type != dnsmessage.TypeA {
 			_ = parser.SkipAnswer()
 			continue
 		}
@@ -234,12 +375,14 @@ func ipv4Answers(response []byte) ([]netip.Addr, uint32) {
 			break
 		}
 		address := netip.AddrFrom4(record.A)
-		if address.IsUnspecified() || address.IsLoopback() || address.IsPrivate() {
+		if address.IsUnspecified() || address.IsLoopback() || address.IsPrivate() ||
+			cgnatPrefix.Contains(address) || linkLocalPrefix.Contains(address) || multicastPrefix.Contains(address) {
 			continue
 		}
 		addresses = append(addresses, address)
-		if minTTL == 0 || header.TTL < minTTL {
-			minTTL = header.TTL
+		if !hasTTL || answerHeader.TTL < minTTL {
+			minTTL = answerHeader.TTL
+			hasTTL = true
 		}
 	}
 	return addresses, minTTL

@@ -1,15 +1,16 @@
 {
 	"luci-app-flowcloud": {
-		"description": "Grant UCI and status access to LuCI app FlowCloud",
+		"description": "Grant UCI and RPC access to LuCI app FlowCloud",
 		"read": {
-			"file": {
-				"/usr/bin/flowcloudd": [ "exec" ],
-				"/etc/init.d/flowcloud": [ "exec" ],
-				"/sbin/logread": [ "exec" ]
+			"ubus": {
+				"luci.flowcloud": [ "status", "presets", "log" ]
 			},
 			"uci": [ "flowcloud", "network" ]
 		},
 		"write": {
+			"ubus": {
+				"luci.flowcloud": [ "diag", "warp_switch", "update_lists", "restart" ]
+			},
 			"uci": [ "flowcloud" ]
 		}
 	}

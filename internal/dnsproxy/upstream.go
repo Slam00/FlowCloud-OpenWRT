@@ -28,10 +28,14 @@ func ParseUpstream(value string) (Upstream, error) {
 	value = strings.TrimSpace(value)
 	switch {
 	case strings.HasPrefix(value, "https://"):
-		if _, err := url.Parse(value); err != nil {
+		parsed, err := url.Parse(value)
+		if err != nil {
 			return nil, err
 		}
-		return newDoH(value), nil
+		if parsed.Host == "" {
+			return nil, fmt.Errorf("DNS server %q must include a host", value)
+		}
+		return newDoH(value, parsed.Hostname()), nil
 	case strings.HasPrefix(value, "tcp://"):
 		address, err := withPort(strings.TrimPrefix(value, "tcp://"))
 		if err != nil {
@@ -92,7 +96,9 @@ func (p *plain) exchangeUDP(ctx context.Context, query []byte) ([]byte, error) {
 	if _, err := connection.Write(query); err != nil {
 		return nil, err
 	}
-	buffer := make([]byte, 65535)
+	bufPtr := udpReadPool.Get().(*[]byte)
+	defer udpReadPool.Put(bufPtr)
+	buffer := *bufPtr
 	for {
 		count, err := connection.Read(buffer)
 		if err != nil {
@@ -135,8 +141,16 @@ type doh struct {
 	client *http.Client
 }
 
-func newDoH(endpoint string) *doh {
-	return &doh{url: endpoint, client: netx.DirectHTTPClient(8 * time.Second)}
+func newDoH(endpoint, hostname string) *doh {
+	var client *http.Client
+	if net.ParseIP(strings.Trim(hostname, "[]")) == nil {
+		// Bootstrap DoH hostnames via direct marked IP resolvers so dnsmasq
+		// redirecting to flowcloudd cannot create a self-referential loop.
+		client = netx.DirectHTTPClientWithBootstrap(8*time.Second, []string{"1.1.1.1:53", "8.8.8.8:53"})
+	} else {
+		client = netx.DirectHTTPClient(8 * time.Second)
+	}
+	return &doh{url: endpoint, client: client}
 }
 
 func (d *doh) String() string { return d.url }
@@ -154,6 +168,7 @@ func (d *doh) Exchange(ctx context.Context, query []byte) ([]byte, error) {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return nil, fmt.Errorf("%s: HTTP %d", d.url, response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 65535))

@@ -58,6 +58,7 @@ type Client struct {
 	Mark uint32
 
 	mutex     sync.Mutex
+	transport *http.Transport
 	session   *se.SEClient
 	endpoints []se.SEIPEntry
 	selected  int
@@ -74,21 +75,35 @@ func (c *Client) Start(ctx context.Context) error {
 	// The API answers on its address without SNI and with a self-signed
 	// certificate, like opera-proxy dials it; the proxies themselves are
 	// verified by the dialer.
-	tlsConfig := &tls.Config{InsecureSkipVerify: true}
-	session, err := se.NewSEClient(apiLogin, apiPassword, &http.Transport{
+	tlsConfig := &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+		NextProtos:         []string{"h2", "http/1.1"},
+	}
+	transport := &http.Transport{
 		DialContext: carrier.DialContext,
-		DialTLSContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			connection, err := carrier.DialContext(ctx, network, address)
+		DialTLSContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			connection, err := carrier.DialContext(dialCtx, network, address)
 			if err != nil {
 				return nil, err
 			}
-			return tls.Client(connection, tlsConfig), nil
+			tlsConn := tls.Client(connection, tlsConfig)
+			handshakeCtx, cancel := context.WithTimeout(dialCtx, apiTimeout)
+			err = tlsConn.HandshakeContext(handshakeCtx)
+			cancel()
+			if err != nil {
+				_ = connection.Close()
+				return nil, err
+			}
+			return tlsConn, nil
 		},
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: apiTimeout,
-	})
+	}
+	session, err := se.NewSEClient(apiLogin, apiPassword, transport)
 	if err != nil {
+		transport.CloseIdleConnections()
 		return err
 	}
 	step := func(name string, call func(context.Context) error) error {
@@ -100,9 +115,11 @@ func (c *Client) Start(ctx context.Context) error {
 		return nil
 	}
 	if err := step("registration", session.AnonRegister); err != nil {
+		transport.CloseIdleConnections()
 		return err
 	}
 	if err := step("device registration", session.RegisterDevice); err != nil {
+		transport.CloseIdleConnections()
 		return err
 	}
 	var endpoints []se.SEIPEntry
@@ -112,9 +129,11 @@ func (c *Client) Start(ctx context.Context) error {
 		return err
 	})
 	if err != nil {
+		transport.CloseIdleConnections()
 		return err
 	}
 	if len(endpoints) == 0 {
+		transport.CloseIdleConnections()
 		return errors.New("opera discover: no proxies for " + c.Country)
 	}
 	dialers := make([]*dialer.ProxyDialer, len(endpoints))
@@ -128,10 +147,21 @@ func (c *Client) Start(ctx context.Context) error {
 			carrier)
 	}
 	c.mutex.Lock()
-	c.session, c.endpoints, c.dialers, c.selected = session, endpoints, dialers, 0
+	previous := c.transport
+	c.transport, c.session, c.endpoints, c.dialers, c.selected = transport, session, endpoints, dialers, 0
 	c.refreshed = time.Now()
 	c.mutex.Unlock()
+	if previous != nil {
+		previous.CloseIdleConnections()
+	}
 	return nil
+}
+
+// InvalidateAuth forces the next Refresh call to renew credentials.
+func (c *Client) InvalidateAuth() {
+	c.mutex.Lock()
+	c.refreshed = time.Time{}
+	c.mutex.Unlock()
 }
 
 // Refresh renews the login when it is due; the caller runs it periodically.
@@ -161,11 +191,13 @@ func (c *Client) Refresh(ctx context.Context) error {
 // Endpoint is the selected proxy's address.
 func (c *Client) Endpoint() string {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	if len(c.endpoints) == 0 {
+	if len(c.endpoints) == 0 || c.selected < 0 || c.selected >= len(c.endpoints) {
+		c.mutex.Unlock()
 		return ""
 	}
-	return c.endpoints[c.selected].NetAddr()
+	endpoint := c.endpoints[c.selected].NetAddr()
+	c.mutex.Unlock()
+	return endpoint
 }
 
 // Select tries the proxies in order from the current one and keeps the first
@@ -189,9 +221,11 @@ func (c *Client) Select(ctx context.Context, target string) (time.Duration, erro
 			continue
 		}
 		elapsed := time.Since(started)
-		connection.Close()
+		_ = connection.Close()
 		c.mutex.Lock()
-		c.selected = index
+		if index < len(c.dialers) {
+			c.selected = index
+		}
 		c.mutex.Unlock()
 		return elapsed, nil
 	}
@@ -201,7 +235,7 @@ func (c *Client) Select(ctx context.Context, target string) (time.Duration, erro
 // DialContext opens address (host:port) through the selected proxy.
 func (c *Client) DialContext(ctx context.Context, address string) (net.Conn, error) {
 	c.mutex.Lock()
-	if len(c.dialers) == 0 {
+	if len(c.dialers) == 0 || c.selected < 0 || c.selected >= len(c.dialers) {
 		c.mutex.Unlock()
 		return nil, errors.New("opera: not started")
 	}

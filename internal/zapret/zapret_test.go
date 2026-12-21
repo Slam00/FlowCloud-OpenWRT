@@ -43,3 +43,23 @@ func TestAllOK(t *testing.T) {
 		t.Fatal("result helpers are wrong")
 	}
 }
+
+func TestParseCustomArgs(t *testing.T) {
+	got, err := ParseCustomArgs(`--filter-tcp=443 "--hostlist-domains=example.com foo" --lua-desync='fake:blob=x'`)
+	if err != nil || len(got) != 3 || got[1] != "--hostlist-domains=example.com foo" || got[2] != "--lua-desync=fake:blob=x" {
+		t.Fatalf("got %q, err %v", got, err)
+	}
+	for _, bad := range []string{
+		"",
+		`--filter-tcp=443 "unterminated`,
+		"--qnum=99",
+		"--fwmark=0x1",
+		"--lua-init=@/tmp/evil.lua",
+		"--daemon",
+		"--debug=@/tmp/log",
+	} {
+		if _, err := ParseCustomArgs(bad); err == nil {
+			t.Errorf("ParseCustomArgs(%q) should fail", bad)
+		}
+	}
+}

@@ -203,19 +203,29 @@ var quicInitialSalt = []byte{
 }
 
 // genQUICI1 builds a real, correctly protected QUIC v1 Initial carrying a TLS
-// ClientHello for sni, then marks the ClientHello random and the AEAD tag as
-// random so every handshake sends a fresh-looking Initial.
+// ClientHello for sni, padded to 1200 bytes (RFC 9000 §14.1), then marks the
+// ClientHello random and the AEAD tag as random so every handshake sends a
+// fresh-looking Initial.
 func genQUICI1(_ *mrand.Rand, sni string) (string, error) {
-	dcid := randomBytes(1)
+	dcid := randomBytes(8)
 	pkn := []byte{0}
 	hello := tlsClientHello(sni)
 	payload := quicCryptoFrame(hello)
+	frameHeaderLen := len(payload) - len(hello)
+	// Fixed header = 1+4+1+len(dcid)+1+1+2(varint)+len(pkn) = 19 bytes; tag = 16 bytes.
+	const minQUICPacket = 1200
+	headerOverhead := 1 + 4 + 1 + len(dcid) + 1 + 1 + 2 + len(pkn) + quicTagLen
+	paddingLen := 0
+	if len(payload)+headerOverhead < minQUICPacket {
+		paddingLen = minQUICPacket - headerOverhead - len(payload)
+		payload = append(payload, make([]byte, paddingLen)...)
+	}
 
 	packet, headerLen, err := quicInitialPacket(dcid, pkn, payload)
 	if err != nil {
 		return "", err
 	}
-	parts := quicCutParts(len(payload)-len(hello), len(hello), len(pkn), headerLen)
+	parts := quicCutParts(frameHeaderLen, len(hello), len(pkn), headerLen, paddingLen)
 	return quicToCPS(packet, parts), nil
 }
 
@@ -307,7 +317,7 @@ func tlsClientHello(sni string) []byte {
 
 	body := []byte{0x03, 0x03}
 	body = append(body, randomBytes(quicHelloRandLen)...)
-	body = append(body, 0, 0, 0, 0) // no session id, no cipher suites, no compression
+	body = append(body, 0, 0, 2, 0x13, 0x01, 0) // no session id, TLS_AES_128_GCM_SHA256, no compression
 	body = binary.BigEndian.AppendUint16(body, uint16(len(ext)))
 	body = append(body, ext...)
 
@@ -318,14 +328,14 @@ func tlsClientHello(sni string) []byte {
 // quicCutParts returns alternating keep/randomize byte counts over the finished
 // packet. The static prefix must cover the header protection sample, so the
 // first cut never starts before ciphertext byte 20-len(pkn).
-func quicCutParts(frameHeaderLen, helloLen, pknLen, headerLen int) []int {
+func quicCutParts(frameHeaderLen, helloLen, pknLen, headerLen, paddingLen int) []int {
 	keep := frameHeaderLen + tlsHandshakeHead
 	randomized := quicHelloRandLen
 	if short := quicSampleEnd - pknLen - keep; short > 0 {
 		keep += short
 		randomized -= short
 	}
-	return []int{headerLen + keep, randomized, helloLen - tlsHandshakeHead - quicHelloRandLen, quicTagLen}
+	return []int{headerLen + keep, randomized, helloLen - tlsHandshakeHead - quicHelloRandLen + paddingLen, quicTagLen}
 }
 
 func quicToCPS(packet []byte, parts []int) string {

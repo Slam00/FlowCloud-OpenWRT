@@ -60,6 +60,102 @@ func Lookup(name string) (Strategy, bool) {
 	return Strategy{}, false
 }
 
+// ParseCustomArgs splits custom nfqws2 profile arguments using shell-like
+// quoting and rejects flags that could hijack daemon plumbing or execute files.
+func ParseCustomArgs(raw string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	escaped := false
+	hasToken := false
+	flush := func() {
+		if hasToken {
+			args = append(args, cur.String())
+			cur.Reset()
+			hasToken = false
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			hasToken = true
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			hasToken = true
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\' || raw[i+1] == '$' || raw[i+1] == '`') {
+					escaped = true
+				} else {
+					cur.WriteByte(c)
+				}
+			default:
+				cur.WriteByte(c)
+			}
+			hasToken = true
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			flush()
+		case '\'':
+			inSingle = true
+			hasToken = true
+		case '"':
+			inDouble = true
+			hasToken = true
+		case '\\':
+			escaped = true
+			hasToken = true
+		default:
+			cur.WriteByte(c)
+			hasToken = true
+		}
+	}
+	if escaped || inSingle || inDouble {
+		return nil, errors.New("unterminated quote or escape in custom zapret arguments")
+	}
+	flush()
+	if len(args) == 0 {
+		return nil, errors.New("custom zapret arguments are empty")
+	}
+	for _, arg := range args {
+		if strings.ContainsRune(arg, 0) {
+			return nil, errors.New("NUL byte is not allowed in custom zapret arguments")
+		}
+		flagName := arg
+		flagVal := ""
+		if idx := strings.IndexByte(arg, '='); idx >= 0 {
+			flagName = arg[:idx]
+			flagVal = arg[idx+1:]
+		}
+		switch flagName {
+		case "--qnum", "--fwmark", "--daemon", "--pidfile", "--lua-init",
+			"--user", "--uid", "--gid", "--chdir", "--chroot", "--writeable":
+			return nil, fmt.Errorf("flag %s is managed by flowcloudd and cannot be used in custom arguments", flagName)
+		case "--debug":
+			if strings.HasPrefix(flagVal, "@") || strings.Contains(flagVal, ":@") {
+				return nil, errors.New("writing debug logs to files is not allowed in custom arguments")
+			}
+		}
+	}
+	return args, nil
+}
+
 // Args builds the nfqws2 command line for a strategy; custom holds complete
 // profile arguments and replaces the built-in profiles.
 func Args(binaryDir, luaDir string, queue int, strategy Strategy, custom string) []string {
@@ -74,25 +170,32 @@ func Args(binaryDir, luaDir string, queue int, strategy Strategy, custom string)
 	if strings.TrimSpace(profiles) == "" {
 		profiles = tlsFilter + " " + strategy.TLS + " --new " + quicProfile + " --new " + httpProfile
 	}
-	return append(args, strings.Fields(profiles)...)
+	parsed, err := ParseCustomArgs(profiles)
+	if err != nil {
+		return args
+	}
+	return append(args, parsed...)
 }
 
 // Available reports whether nfqws2 and its Lua libraries are installed.
 func Available(binary, luaDir string) error {
-	if info, err := os.Stat(binary); err != nil || info.IsDir() {
-		return fmt.Errorf("nfqws2 is not installed at %s", binary)
+	info, err := os.Stat(binary)
+	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		return fmt.Errorf("nfqws2 is not installed or not executable at %s", binary)
 	}
-	if _, err := os.Stat(path.Join(luaDir, "zapret-lib.lua")); err != nil {
-		return fmt.Errorf("zapret2 Lua libraries are missing in %s", luaDir)
+	for _, lua := range []string{"zapret-lib.lua", "zapret-antidpi.lua", "zapret-auto.lua"} {
+		if _, err := os.Stat(path.Join(luaDir, lua)); err != nil {
+			return fmt.Errorf("zapret2 Lua library %s is missing in %s", lua, luaDir)
+		}
 	}
 	return nil
 }
 
 // Validate runs nfqws2 --dry-run on the arguments.
-func Validate(binary string, args []string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func Validate(ctx context.Context, binary string, args []string) error {
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, binary, append([]string{"--dry-run"}, args...)...)
+	command := exec.CommandContext(runCtx, binary, append([]string{"--dry-run"}, args...)...)
 	var output bytes.Buffer
 	command.Stdout = &output
 	command.Stderr = &output
@@ -103,24 +206,60 @@ func Validate(binary string, args []string) error {
 	return nil
 }
 
+// tailBuffer keeps only the last max bytes written, protecting router RAM from
+// chatty stderr output.
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.max {
+		drop := len(b.buf) + len(p) - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
 // Process supervises one nfqws2 instance and restarts it when it exits.
 type Process struct {
 	Binary string
 
-	mutex   sync.Mutex
-	args    []string
-	cancel  context.CancelFunc
-	done    chan struct{}
-	lastErr string
+	lifeMutex sync.Mutex
+	mutex     sync.Mutex
+	args      []string
+	cancel    context.CancelFunc
+	done      chan struct{}
+	lastErr   string
 }
 
 // Start replaces the running instance with one using args.
 func (p *Process) Start(parent context.Context, args []string) {
-	p.Stop()
+	p.lifeMutex.Lock()
+	defer p.lifeMutex.Unlock()
+	p.stopLocked()
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	p.mutex.Lock()
-	p.args, p.cancel, p.done = args, cancel, done
+	p.args, p.cancel, p.done, p.lastErr = append([]string(nil), args...), cancel, done, ""
 	p.mutex.Unlock()
 	go func() {
 		defer close(done)
@@ -133,9 +272,10 @@ func (p *Process) Start(parent context.Context, args []string) {
 		for ctx.Err() == nil {
 			started := time.Now()
 			command := exec.CommandContext(ctx, p.Binary, args...)
-			var output bytes.Buffer
+			setGracefulCancel(command)
+			output := &tailBuffer{max: 8192}
 			command.Stdout = io.Discard
-			command.Stderr = &output
+			command.Stderr = output
 			err := command.Run()
 			if ctx.Err() != nil {
 				return
@@ -147,14 +287,16 @@ func (p *Process) Start(parent context.Context, args []string) {
 			p.mutex.Lock()
 			p.lastErr = fmt.Sprintf("nfqws2 exited: %v %s", err, message)
 			p.mutex.Unlock()
-			log.Printf("zapret: %s", p.lastErr)
+			log.Printf("zapret: %s", p.LastError())
 			if time.Since(started) > time.Minute {
 				delay = time.Second
 			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(delay):
+			case <-timer.C:
 			}
 			if delay < 30*time.Second {
 				delay *= 2
@@ -165,6 +307,12 @@ func (p *Process) Start(parent context.Context, args []string) {
 
 // Stop terminates the instance and waits for it.
 func (p *Process) Stop() {
+	p.lifeMutex.Lock()
+	defer p.lifeMutex.Unlock()
+	p.stopLocked()
+}
+
+func (p *Process) stopLocked() {
 	p.mutex.Lock()
 	cancel, done := p.cancel, p.done
 	p.cancel, p.done = nil, nil
@@ -280,7 +428,7 @@ func probeOne(ctx context.Context, url string, mark uint32) URLResult {
 	if !result.OK || !strings.HasPrefix(url, "https://") {
 		return result
 	}
-	short := probeWith(ctx, url, mark, shortHello)
+	short := probeWith(ctx, url, mark, shortHello.Clone())
 	if !short.OK {
 		short.Error = "TLS 1.2: " + short.Error
 		return short
@@ -317,6 +465,11 @@ func probeWith(ctx context.Context, url string, mark uint32, tlsConfig *tls.Conf
 		return result
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnavailableForLegalReasons || response.StatusCode >= 500 {
+		result.Ms = time.Since(started).Milliseconds()
+		result.Error = fmt.Sprintf("HTTP %d", response.StatusCode)
+		return result
+	}
 	read, err := io.CopyN(io.Discard, response.Body, probeEnoughBytes)
 	result.Bytes = read
 	result.Ms = time.Since(started).Milliseconds()

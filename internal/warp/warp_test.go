@@ -173,7 +173,7 @@ func TestAWG3Args(t *testing.T) {
 	if onValues["random-trailers"] != "on" || offValues["random-trailers"] != "off" {
 		t.Fatal("random trailers must follow the switch")
 	}
-	if onValues["content-padding-addition"] != "10-100" || offValues["content-padding-addition"] != "0" {
+	if onValues["content-padding-addition"] != "10-60" || offValues["content-padding-addition"] != "0" {
 		t.Fatal("content padding must be set or reset")
 	}
 	if !strings.HasPrefix(onValues["i2"], "<b 0x") || offValues["i2"] != "" {
@@ -186,5 +186,33 @@ func TestAWG3Args(t *testing.T) {
 	}
 	if Keepalive(true) != "25-35" || Keepalive(false) != "25" {
 		t.Fatal("keepalive")
+	}
+}
+
+func TestParseTraceColoAndMasqueCandidates(t *testing.T) {
+	if got := ParseTraceColo(map[string][]string{"Cf-Ray": {"9abc1234-HEL"}}, nil); got != "HEL" {
+		t.Fatalf("CF-RAY colo = %q, want HEL", got)
+	}
+	if got := ParseTraceColo(map[string][]string{"Cf-Ray": {"9abc1234-DME"}}, []byte("fl=1\ncolo=ARN\n")); got != "ARN" {
+		t.Fatalf("body colo = %q, want ARN", got)
+	}
+	if got := ParseTraceColo(map[string][]string{"Cf-Ray": {"bad-123"}}, []byte("colo=xx\n")); got != "" {
+		t.Fatalf("invalid colo gave %q", got)
+	}
+	candidates := MasqueCandidates(mrand.New(mrand.NewSource(1)))
+	h3, h2 := 0, 0
+	for _, c := range candidates {
+		switch c.Transport {
+		case "masque-h3":
+			h3++
+		case "masque-h2":
+			h2++
+			if strings.HasPrefix(c.Endpoint, "162.159.198.1:") || strings.HasPrefix(c.Endpoint, "162.159.199.1:") {
+				t.Fatalf("H2 must exclude .1: %s", c.Endpoint)
+			}
+		}
+	}
+	if h3 == 0 || h2 == 0 {
+		t.Fatalf("expected both H3 and H2 candidates, got h3=%d h2=%d", h3, h2)
 	}
 }

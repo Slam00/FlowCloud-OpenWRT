@@ -1,0 +1,118 @@
+#!/bin/sh
+# RPCD backend for LuCI app FlowCloud. Narrowly exposes daemon actions so the
+# web UI does not require unrestricted file.exec on root binaries.
+
+. /usr/share/libubox/jshn.sh
+
+DAEMON="/usr/bin/flowcloudd"
+
+case "$1" in
+	list)
+		json_init
+		json_add_object "status"
+		json_close_object
+		json_add_object "presets"
+		json_close_object
+		json_add_object "log"
+		json_close_object
+		json_add_object "diag"
+		json_add_string "target" "string"
+		json_close_object
+		json_add_object "warp_switch"
+		json_add_string "name" "string"
+		json_close_object
+		json_add_object "update_lists"
+		json_close_object
+		json_add_object "restart"
+		json_close_object
+		json_dump
+		;;
+	call)
+		case "$2" in
+			status)
+				out="$("$DAEMON" status -json 2>/dev/null)"
+				[ -n "$out" ] && printf '%s\n' "$out" || printf '{"running":false}\n'
+				;;
+			presets)
+				out="$("$DAEMON" presets 2>/dev/null)"
+				[ -n "$out" ] || out="[]"
+				printf '{"presets":%s}\n' "$out"
+				;;
+			log)
+				text="$(/sbin/logread -e flowcloud 2>/dev/null | tail -n 150)"
+				json_init
+				json_add_string "log" "$text"
+				json_dump
+				;;
+			diag)
+				read -r input
+				json_load "$input"
+				json_get_var target target
+				case "$target" in
+					""|-*|*[[:space:]]*)
+						json_init
+						json_add_string "error" "invalid target"
+						json_dump
+						exit 0
+						;;
+				esac
+				if [ "${#target}" -gt 256 ]; then
+					json_init
+					json_add_string "error" "target too long"
+					json_dump
+					exit 0
+				fi
+				out="$("$DAEMON" diag -json -- "$target" 2>&1)"
+				rc=$?
+				if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+					json_init
+					json_add_string "error" "${out:-diagnostic failed}"
+					json_dump
+					exit 0
+				fi
+				printf '%s\n' "$out"
+				;;
+			warp_switch)
+				read -r input
+				json_load "$input"
+				json_get_var name name
+				case "$name" in
+					""|*[!A-Za-z0-9_]*)
+						json_init
+						json_add_int "code" 1
+						json_add_string "error" "invalid tunnel name"
+						json_dump
+						exit 0
+						;;
+				esac
+				err="$("$DAEMON" warp-switch "$name" 2>&1)"
+				rc=$?
+				json_init
+				json_add_int "code" "$rc"
+				[ "$rc" -ne 0 ] && json_add_string "error" "$err"
+				json_dump
+				;;
+			update_lists)
+				err="$("$DAEMON" update-lists 2>&1)"
+				rc=$?
+				json_init
+				json_add_int "code" "$rc"
+				[ "$rc" -ne 0 ] && json_add_string "error" "$err"
+				json_dump
+				;;
+			restart)
+				err="$(/etc/init.d/flowcloud restart 2>&1)"
+				rc=$?
+				json_init
+				json_add_int "code" "$rc"
+				[ "$rc" -ne 0 ] && json_add_string "error" "$err"
+				json_dump
+				;;
+			*)
+				json_init
+				json_add_string "error" "unknown method"
+				json_dump
+				;;
+		esac
+		;;
+esac

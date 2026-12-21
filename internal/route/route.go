@@ -34,22 +34,55 @@ func exists(index int) bool {
 	if err != nil {
 		return false
 	}
-	return strings.Contains(output, "lookup "+strconv.Itoa(TableID(index)))
+	return rulePresent(output, index)
+}
+
+func rulePresent(output string, index int) bool {
+	wantMark := uint64(netx.TunnelMark(index))
+	wantMask := uint64(netx.MarkMask)
+	wantTable := strconv.Itoa(TableID(index))
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		hasMark := false
+		hasTable := false
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "fwmark" {
+				markStr, maskStr, ok := strings.Cut(fields[i+1], "/")
+				if ok {
+					m, merr := strconv.ParseUint(markStr, 0, 32)
+					k, kerr := strconv.ParseUint(maskStr, 0, 32)
+					if merr == nil && kerr == nil && m == wantMark && k == wantMask {
+						hasMark = true
+					}
+				}
+			}
+			if fields[i] == "lookup" && fields[i+1] == wantTable {
+				hasTable = true
+			}
+		}
+		if hasMark && hasTable {
+			return true
+		}
+	}
+	return false
 }
 
 // SetDevice points the tunnel's table at device. With failClosed an
-// unreachable route stays behind when the device disappears, so marked
-// traffic is dropped instead of leaking to the main table.
+// unreachable route is installed first and stays behind when the device
+// disappears, so marked traffic is dropped instead of leaking to the main table.
 func SetDevice(index int, device string, failClosed bool) error {
 	table := strconv.Itoa(TableID(index))
+	if failClosed {
+		if _, err := system.Run("ip", "route", "replace", "unreachable", "default", "metric", "32000", "table", table); err != nil {
+			return err
+		}
+	}
 	if _, err := system.Run("ip", "route", "replace", "default", "dev", device, "table", table); err != nil {
 		return err
 	}
-	if failClosed {
-		_, err := system.Run("ip", "route", "replace", "unreachable", "default", "metric", "32000", "table", table)
-		return err
+	if !failClosed {
+		_, _ = system.Run("ip", "route", "del", "unreachable", "default", "metric", "32000", "table", table)
 	}
-	_, _ = system.Run("ip", "route", "del", "unreachable", "default", "metric", "32000", "table", table)
 	return nil
 }
 
@@ -67,14 +100,34 @@ func Clear(index int) {
 	_, _ = system.Run("ip", "route", "flush", "table", strconv.Itoa(TableID(index)))
 }
 
-// Cleanup removes every FlowCloud rule and table.
+// Cleanup removes every FlowCloud rule and table without touching unrelated
+// rules that may share RulePriority.
 func Cleanup(maxIndex int) {
-	for attempt := 0; attempt < 64; attempt++ {
-		if _, err := system.Run("ip", "rule", "del", "priority", strconv.Itoa(RulePriority)); err != nil {
-			break
-		}
-	}
 	for index := 1; index <= maxIndex; index++ {
+		mark := fmt.Sprintf("0x%x/0x%x", netx.TunnelMark(index), netx.MarkMask)
+		table := strconv.Itoa(TableID(index))
+		for attempt := 0; attempt < 8; attempt++ {
+			if _, err := system.Run("ip", "rule", "del", "fwmark", mark, "lookup", table, "priority", strconv.Itoa(RulePriority)); err != nil {
+				break
+			}
+		}
+		Clear(index)
+	}
+}
+
+// CleanupUnused removes rules and tables for indices not present in keep.
+func CleanupUnused(maxIndex int, keep map[int]bool) {
+	for index := 1; index <= maxIndex; index++ {
+		if keep[index] {
+			continue
+		}
+		mark := fmt.Sprintf("0x%x/0x%x", netx.TunnelMark(index), netx.MarkMask)
+		table := strconv.Itoa(TableID(index))
+		for attempt := 0; attempt < 8; attempt++ {
+			if _, err := system.Run("ip", "rule", "del", "fwmark", mark, "lookup", table, "priority", strconv.Itoa(RulePriority)); err != nil {
+				break
+			}
+		}
 		Clear(index)
 	}
 }

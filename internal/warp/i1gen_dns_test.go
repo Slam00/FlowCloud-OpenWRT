@@ -75,3 +75,17 @@ func TestDNSAnswerI1IsAValidResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestQUICI1MinPacketSize(t *testing.T) {
+	chain, err := genQUICI1(mrand.New(mrand.NewSource(1)), "www.apple.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := expandCPS(t, chain)
+	if len(packet) < 1200 {
+		t.Fatalf("QUIC Initial packet too short: %d bytes (want >= 1200)", len(packet))
+	}
+	if packet[5] != 8 {
+		t.Fatalf("DCID length = %d, want 8", packet[5])
+	}
+}

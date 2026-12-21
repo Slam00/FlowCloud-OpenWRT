@@ -48,13 +48,14 @@ type Daemon struct {
 	opts  Options
 	board *statusBoard
 
-	mutex    sync.Mutex
-	cfg      *config.Config
-	store    *lists.Store
-	proxy    *dnsproxy.Proxy
-	adder    *nft.Adder
-	resolved map[string]lists.Result
-	bypass   map[string][]netip.Prefix // extra bypass prefixes by tunnel
+	mutex       sync.Mutex
+	bypassMutex sync.Mutex
+	cfg         *config.Config
+	store       *lists.Store
+	proxy       *dnsproxy.Proxy
+	adder       *nft.Adder
+	resolved    map[string]lists.Result
+	bypass      map[string][]netip.Prefix // extra bypass prefixes by tunnel
 	// recent outlives reloads, so zapret checks keep the hosts in use.
 	recent *dnsproxy.Recent
 	// switches holds a channel per running WARP tunnel for manual switches.
@@ -113,11 +114,13 @@ func (d *Daemon) Run(ctx context.Context, signals Signals) error {
 			d.shutdown(false)
 		case err := <-done:
 			cancel()
-			d.shutdown(false)
 			if err != nil {
+				d.shutdown(true)
 				log.Printf("stopped: %v", err)
 				d.board.update(func(status *Status) { status.Running = false; status.Error = err.Error() })
 				d.board.write()
+			} else {
+				d.shutdown(false)
 			}
 			// Wait for a config change (reload) or exit.
 			select {
@@ -146,6 +149,7 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 	d.dropStaleWarpDevices(cfg)
 	d.board.update(func(status *Status) {
 		*status = Status{Version: d.opts.Version, StartedAt: status.StartedAt}
+		status.UnmatchedPrimary = cfg.Settings.UnmatchedTunnel
 		status.DNS.Listen = cfg.Settings.DNSListen
 		status.DNS.Upstreams = cfg.Settings.DNSUpstreams
 		status.DNS.Dnsmasq = cfg.Settings.DnsmasqIntegration
@@ -158,11 +162,20 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 		}
 	})
 	if !cfg.Settings.Enabled {
+		backupPath := filepath.Join(d.opts.StateDir, "dnsmasq-backup.json")
+		if err := restoreDnsmasq(cfg.Settings.DNSListen, backupPath); err != nil {
+			d.warn("dnsmasq: " + err.Error())
+		}
+		_ = nft.Delete()
+		route.Cleanup(config.MaxTunnels)
 		d.board.update(func(status *Status) { status.Error = "FlowCloud is disabled in settings" })
 		d.board.write()
 		<-ctx.Done()
 		return nil
 	}
+
+	workCtx, workCancel := context.WithCancel(ctx)
+	defer workCancel()
 
 	upstreams := make([]dnsproxy.Upstream, 0, len(cfg.Settings.DNSUpstreams))
 	for _, value := range cfg.Settings.DNSUpstreams {
@@ -173,40 +186,67 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 		upstreams = append(upstreams, upstream)
 	}
 
+	adder := nft.NewAdder()
+	defer adder.Close()
 	d.mutex.Lock()
 	d.cfg = cfg
 	d.store = lists.NewStore(filepath.Join(d.opts.StateDir, "lists"), netx.DirectHTTPClient(60*time.Second))
-	d.adder = nft.NewAdder()
+	d.adder = adder
 	d.bypass = map[string][]netip.Prefix{}
 	d.resolved = map[string]lists.Result{}
 	d.mutex.Unlock()
 
 	d.resolveSections()
+	enabledIndices := map[int]bool{}
+	for _, tunnel := range cfg.Tunnels {
+		if tunnel.Enabled {
+			enabledIndices[tunnel.Index] = true
+		}
+	}
+	route.CleanupUnused(config.MaxTunnels, enabledIndices)
+	for _, tunnel := range cfg.Tunnels {
+		if !tunnel.Enabled {
+			continue
+		}
+		if err := route.Install(tunnel.Index); err != nil {
+			return err
+		}
+		if tunnel.FailClosed && tunnel.Type != config.TunnelOpera && !system.LinkExists(tunnel.Device) {
+			if err := route.FailClosedOnly(tunnel.Index); err != nil {
+				return err
+			}
+		}
+	}
 	ruleset := d.ruleset()
 	if err := nft.Apply(ruleset.Render()); err != nil {
 		return err
 	}
 	d.restoreLearned(ruleset)
-	route.Cleanup(config.MaxTunnels)
-	for _, tunnel := range cfg.Tunnels {
-		if tunnel.Enabled {
-			if err := route.Install(tunnel.Index); err != nil {
-				return err
-			}
-		}
-	}
 
-	d.proxy = &dnsproxy.Proxy{
-		Listen:     cfg.Settings.DNSListen,
-		Upstreams:  upstreams,
-		StripAAAA:  cfg.Settings.StripAAAA,
-		MinTimeout: cfg.Settings.MinSetTimeout,
-		Adder:      d.adder,
-		Recent:     d.recent,
+	proxy := &dnsproxy.Proxy{
+		Listen:             cfg.Settings.DNSListen,
+		Upstreams:          upstreams,
+		StripAAAA:          cfg.Settings.StripAAAA,
+		StripUnmatchedAAAA: cfg.Settings.StripAAAA && cfg.Settings.UnmatchedTunnel != "",
+		MinTimeout:         cfg.Settings.MinSetTimeout,
+		Adder:              adder,
+		Recent:             d.recent,
 	}
-	d.proxy.SetState(d.dnsState())
+	proxy.SetState(d.dnsState())
+	if err := proxy.Start(); err != nil {
+		return fmt.Errorf("DNS proxy on %s: %w", cfg.Settings.DNSListen, err)
+	}
+	d.mutex.Lock()
+	d.proxy = proxy
+	d.mutex.Unlock()
+
+	var wait sync.WaitGroup
 	dnsErrors := make(chan error, 1)
-	go func() { dnsErrors <- d.proxy.Serve(ctx) }()
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		dnsErrors <- proxy.Serve(workCtx)
+	}()
 
 	backupPath := filepath.Join(d.opts.StateDir, "dnsmasq-backup.json")
 	if cfg.Settings.DnsmasqIntegration {
@@ -220,9 +260,12 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 		d.warn("podkop is running: both services redirect DNS and mark traffic; disable one of them")
 	}
 
-	// Only tunnels an enabled section routes to are brought up: an unused WARP
+	// Only tunnels used by sections or remaining LAN traffic are brought up: an unused WARP
 	// tunnel would keep probing endpoints and holding memory for nothing.
 	used := map[string]bool{}
+	for _, tunnel := range cfg.Unmatched {
+		used[tunnel.Name] = true
+	}
 	d.mutex.Lock()
 	for _, section := range d.activeSections() {
 		if section.Action == config.ActionTunnel {
@@ -236,7 +279,6 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 		}
 	}
 	d.mutex.Unlock()
-	var wait sync.WaitGroup
 	for _, tunnel := range cfg.Tunnels {
 		if !tunnel.Enabled {
 			if tunnel.Type == config.TunnelWarp {
@@ -259,18 +301,18 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 			defer wait.Done()
 			switch tunnel.Type {
 			case config.TunnelWarp:
-				d.runWarp(ctx, tunnel)
+				d.runWarp(workCtx, tunnel)
 			case config.TunnelInterface:
-				d.runInterface(ctx, tunnel)
+				d.runInterface(workCtx, tunnel)
 			case config.TunnelOpera:
-				d.runOpera(ctx, tunnel)
+				d.runOpera(workCtx, tunnel)
 			}
 		}(tunnel)
 	}
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
-		d.runLists(ctx, updateLists)
+		d.runLists(workCtx, updateLists, cfg.Settings.UpdateInterval, cfg.Settings.DnsmasqIntegration)
 	}()
 	d.mutex.Lock()
 	runZapret := cfg.Zapret.Enabled && d.zapretWanted()
@@ -279,22 +321,46 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			d.runZapret(ctx, cfg.Zapret)
+			d.runZapret(workCtx, cfg.Zapret)
 		}()
 	}
 
 	d.board.update(func(status *Status) { status.Running = true })
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	var active *config.Tunnel
 	for {
+		if cfg.Settings.UnmatchedTunnel != "" {
+			var next *config.Tunnel
+			d.board.update(func(status *Status) {
+				next = selectUnmatched(cfg.Unmatched, status.Tunnels)
+			})
+			if next != active {
+				var mark uint32
+				var name string
+				if next != nil {
+					mark = netx.TunnelMark(next.Index)
+					name = next.Name
+				}
+				if err := nft.SetUnmatched(mark); err != nil {
+					log.Printf("unmatched traffic: %v", err)
+				} else {
+					active = next
+					d.board.update(func(status *Status) { status.UnmatchedActive = name })
+					log.Printf("unmatched LAN traffic: tunnel=%q", name)
+				}
+			}
+		}
 		d.refreshStatus()
 		d.board.write()
 		select {
 		case <-ctx.Done():
+			workCancel()
 			wait.Wait()
 			return nil
 		case err := <-dnsErrors:
 			if err != nil {
+				workCancel()
 				wait.Wait()
 				return fmt.Errorf("DNS proxy on %s: %w", cfg.Settings.DNSListen, err)
 			}
@@ -303,20 +369,45 @@ func (d *Daemon) runOnce(ctx context.Context, updateLists <-chan struct{}) error
 	}
 }
 
-// shutdown removes everything the daemon installed. dnsmasq is restored only
-// when the daemon exits, so a reload does not restart it needlessly.
+// An interface can remain up after its peer stops responding. Require
+// a successful end-to-end probe before using it for new connections.
+func selectUnmatched(candidates []*config.Tunnel, statuses []TunnelStatus) *config.Tunnel {
+	for _, t := range candidates {
+		if t.Name != "" {
+			for _, status := range statuses {
+				if status.Name == t.Name && status.State == "up" && status.PingMs > 0 {
+					return t
+				}
+			}
+			continue
+		}
+		if t.Index >= 1 && t.Index <= len(statuses) {
+			status := statuses[t.Index-1]
+			if status.State == "up" && status.PingMs > 0 {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+// shutdown cleans up after a run. On reload (final == false), nft rules,
+// policy routes, WARP devices, and dnsmasq stay in place so active flows do
+// not drop or leak while the next run applies the new config.
 func (d *Daemon) shutdown(final bool) {
 	d.mutex.Lock()
 	cfg := d.cfg
+	adder := d.adder
 	d.mutex.Unlock()
+	if adder != nil {
+		adder.Close()
+	}
 	d.saveLearned()
-	_ = nft.Delete()
-	route.Cleanup(config.MaxTunnels)
+	if final {
+		_ = nft.Delete()
+		route.Cleanup(config.MaxTunnels)
+	}
 	if cfg != nil {
-		// A reload or a restart keeps the WARP devices with their sessions:
-		// the next run adopts a device that still carries traffic instead of
-		// selecting again, which on some networks costs tens of seconds
-		// before a fresh flow passes data.
 		_, restartErr := os.Stat(d.restartFlag())
 		keep := !final || restartErr == nil
 		var kept []string
@@ -355,8 +446,21 @@ func (d *Daemon) warn(message string) {
 }
 
 func podkopRunning() bool {
-	output, err := system.Run("pgrep", "-f", "sing-box run")
-	return err == nil && strings.TrimSpace(output) != ""
+	entries, err := filepath.Glob("/proc/[0-9]*/cmdline")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(entry)
+		if err != nil {
+			continue
+		}
+		text := strings.ReplaceAll(string(data), "\x00", " ")
+		if strings.Contains(text, "sing-box run") {
+			return true
+		}
+	}
+	return false
 }
 
 // activeSections are the enabled sections whose tunnel exists and is enabled.
@@ -380,9 +484,12 @@ func (d *Daemon) activeSections() []*config.Section {
 func (d *Daemon) resolveSections() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	for _, section := range d.activeSections() {
-		d.resolved[section.Name] = d.store.Resolve(section)
+	sections := d.activeSections()
+	next := make(map[string]lists.Result, len(sections))
+	for _, section := range sections {
+		next[section.Name] = d.store.Resolve(section)
 	}
+	d.resolved = next
 }
 
 func (d *Daemon) sectionMark(section *config.Section) (uint32, bool) {
@@ -399,23 +506,50 @@ func (d *Daemon) sectionMark(section *config.Section) (uint32, bool) {
 }
 
 func (d *Daemon) bypassPrefixes() []netip.Prefix {
+	seen := map[netip.Prefix]bool{}
 	var prefixes []netip.Prefix
 	for _, extra := range d.bypass {
-		prefixes = append(prefixes, extra...)
+		for _, prefix := range extra {
+			if !seen[prefix] {
+				seen[prefix] = true
+				prefixes = append(prefixes, prefix)
+			}
+		}
 	}
+	sort.Slice(prefixes, func(i, j int) bool {
+		if c := prefixes[i].Addr().Compare(prefixes[j].Addr()); c != 0 {
+			return c < 0
+		}
+		return prefixes[i].Bits() < prefixes[j].Bits()
+	})
 	return prefixes
 }
 
 func (d *Daemon) ruleset() nft.Ruleset {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	var tunnelMarks []uint32
+	for _, tunnel := range d.cfg.Tunnels {
+		if tunnel.Enabled && tunnel.Type != config.TunnelOpera {
+			if mark := netx.TunnelMark(tunnel.Index); mark != 0 {
+				tunnelMarks = append(tunnelMarks, mark)
+			}
+		}
+	}
 	ruleset := nft.Ruleset{
 		SourceInterfaces: d.cfg.Settings.SourceInterfaces,
 		RouteRouter:      d.cfg.Settings.RouteRouterTraffic,
 		Bypass:           d.bypassPrefixes(),
+		TunnelMarks:      tunnelMarks,
 		DNSTimeout:       d.cfg.Settings.MinSetTimeout,
 		ZapretQueue:      d.zapretQueue(),
 		Redirects:        d.operaRedirects(),
+	}
+	if d.cfg.Settings.UnmatchedTunnel != "" {
+		ruleset.Unmatched = make([]uint32, 0, len(d.cfg.Unmatched))
+		for _, t := range d.cfg.Unmatched {
+			ruleset.Unmatched = append(ruleset.Unmatched, netx.TunnelMark(t.Index))
+		}
 	}
 	// Opera sections come first: their sites share addresses with other
 	// Google services, and the Opera proxy sends the connections that are
@@ -478,6 +612,10 @@ func (d *Daemon) applySubnets() error {
 
 // setBypass replaces a tunnel's extra bypass prefixes and reloads the set.
 func (d *Daemon) setBypass(tunnel string, prefixes []netip.Prefix) {
+	// Serialize nft updates without holding d.mutex across the nft subprocess.
+	d.bypassMutex.Lock()
+	defer d.bypassMutex.Unlock()
+
 	d.mutex.Lock()
 	previous := d.bypass[tunnel]
 	same := len(previous) == len(prefixes)
@@ -491,6 +629,7 @@ func (d *Daemon) setBypass(tunnel string, prefixes []netip.Prefix) {
 	d.bypass[tunnel] = prefixes
 	all := d.bypassPrefixes()
 	d.mutex.Unlock()
+
 	parts := make([]string, len(all))
 	for index, prefix := range all {
 		parts[index] = prefix.String()
@@ -500,11 +639,14 @@ func (d *Daemon) setBypass(tunnel string, prefixes []netip.Prefix) {
 		script += fmt.Sprintf("add element inet %s bypass { %s }\n", nft.Table, strings.Join(parts, ", "))
 	}
 	if err := nft.Apply(script); err != nil {
+		d.mutex.Lock()
+		d.bypass[tunnel] = previous
+		d.mutex.Unlock()
 		log.Printf("bypass: %v", err)
 	}
 }
 
-func (d *Daemon) runLists(ctx context.Context, updateLists <-chan struct{}) {
+func (d *Daemon) runLists(ctx context.Context, updateLists <-chan struct{}, interval time.Duration, dnsmasqIntegration bool) {
 	// failed is set when some lists did not download; they are retried soon
 	// instead of at the next daily update (at boot DNS is often not up yet).
 	failed := false
@@ -517,16 +659,19 @@ func (d *Daemon) runLists(ctx context.Context, updateLists <-chan struct{}) {
 			sources = append(sources, sectionSources...)
 		}
 		store := d.store
+		proxy := d.proxy
 		d.mutex.Unlock()
 		if len(sources) == 0 {
+			store.Prune(nil)
 			return
 		}
 		fetchContext, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		errs := store.FetchAll(fetchContext, sources)
+		errs, changed := store.FetchAllChanged(fetchContext, sources)
 		cancel()
 		if ctx.Err() != nil {
 			return
 		}
+		store.Prune(sources)
 		messages := make([]string, 0, len(errs))
 		for _, err := range errs {
 			messages = append(messages, err.Error())
@@ -536,7 +681,12 @@ func (d *Daemon) runLists(ctx context.Context, updateLists <-chan struct{}) {
 		if err := d.applySubnets(); err != nil {
 			messages = append(messages, err.Error())
 		}
-		d.proxy.SetState(d.dnsState())
+		if proxy != nil {
+			proxy.SetState(d.dnsState())
+		}
+		if changed && dnsmasqIntegration {
+			reloadDnsmasqCache()
+		}
 		d.board.update(func(status *Status) {
 			status.ListsUpdated = time.Now().Unix()
 			status.ListErrors = messages
@@ -545,7 +695,10 @@ func (d *Daemon) runLists(ctx context.Context, updateLists <-chan struct{}) {
 		failed = len(errs) > 0
 	}
 	update()
-	ticker := time.NewTicker(d.cfg.Settings.UpdateInterval)
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		// A nil channel never fires: the retry is armed only after a failure.
@@ -572,6 +725,7 @@ func (d *Daemon) refreshStatus() {
 	d.mutex.Lock()
 	cfg := d.cfg
 	resolved := d.resolved
+	proxy := d.proxy
 	d.mutex.Unlock()
 	if cfg == nil {
 		return
@@ -592,11 +746,11 @@ func (d *Daemon) refreshStatus() {
 	}
 	d.board.update(func(status *Status) {
 		status.Sections = sections
-		if d.proxy != nil {
-			status.DNS.Queries = d.proxy.Stats.Queries.Load()
-			status.DNS.Matched = d.proxy.Stats.Matched.Load()
-			status.DNS.Learned = d.proxy.Stats.Learned.Load()
-			status.DNS.Failures = d.proxy.Stats.Failures.Load()
+		if proxy != nil {
+			status.DNS.Queries = proxy.Stats.Queries.Load()
+			status.DNS.Matched = proxy.Stats.Matched.Load()
+			status.DNS.Learned = proxy.Stats.Learned.Load()
+			status.DNS.Failures = proxy.Stats.Failures.Load()
 		}
 	})
 }

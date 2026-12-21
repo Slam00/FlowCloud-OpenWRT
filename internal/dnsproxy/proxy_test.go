@@ -102,3 +102,81 @@ func TestHandleLearnsRoutedDomains(t *testing.T) {
 		t.Fatal("AAAA for a routed domain must be empty")
 	}
 }
+
+type staticUpstream struct {
+	response []byte
+	err      error
+}
+
+func (s *staticUpstream) String() string { return "static" }
+func (s *staticUpstream) Exchange(context.Context, []byte) ([]byte, error) {
+	return s.response, s.err
+}
+
+func buildReply(t *testing.T, id uint16, qr bool, rcode dnsmessage.RCode, addrs ...netip.Addr) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: qr, RCode: rcode})
+	_ = b.StartQuestions()
+	_ = b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+	if len(addrs) > 0 {
+		_ = b.StartAnswers()
+		for _, a := range addrs {
+			_ = b.AResource(dnsmessage.ResourceHeader{Name: dnsmessage.MustNewName("example.com."), Class: dnsmessage.ClassINET, TTL: 0}, dnsmessage.AResource{A: a.As4()})
+		}
+	}
+	msg, err := b.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func TestDNSProxyHardening(t *testing.T) {
+	if _, err := ParseUpstream("https://"); err == nil {
+		t.Fatal("bare https:// upstream must fail")
+	}
+	p := &Proxy{
+		StripAAAA:          true,
+		StripUnmatchedAAAA: true,
+		Upstreams: []Upstream{
+			&staticUpstream{response: buildReply(t, 0x1234, false, dnsmessage.RCodeSuccess)},
+			&staticUpstream{response: buildReply(t, 0x1234, true, dnsmessage.RCodeServerFailure)},
+			&staticUpstream{response: buildReply(t, 0x1234, true, dnsmessage.RCodeSuccess, netip.MustParseAddr("1.1.1.1"))},
+		},
+	}
+	p.SetState(&State{Matcher: NewMatcher([][]string{{"youtube.com"}}), Routes: []Route{{Section: "yt"}}})
+	resp := p.Handle(context.Background(), buildQuery(t, "www.youtube.com.", dnsmessage.TypeA))
+	addrs, ttl := ipv4Answers(resp)
+	if len(addrs) != 1 || addrs[0].String() != "1.1.1.1" || ttl != 0 {
+		t.Fatalf("expected fallback NOERROR 1.1.1.1 ttl 0, got %v ttl %d", addrs, ttl)
+	}
+	for _, qtype := range []dnsmessage.Type{dnsmessage.Type(64), dnsmessage.Type(65)} {
+		r := p.Handle(context.Background(), buildQuery(t, "www.youtube.com.", qtype))
+		var parser dnsmessage.Parser
+		_, _ = parser.Start(r)
+		_ = parser.SkipAllQuestions()
+		if _, err := parser.AnswerHeader(); err != dnsmessage.ErrSectionDone {
+			t.Fatalf("type %d for matched domain must be empty", qtype)
+		}
+	}
+	unmatchedAAAA := p.Handle(context.Background(), buildQuery(t, "example.org.", dnsmessage.TypeAAAA))
+	var parser dnsmessage.Parser
+	_, _ = parser.Start(unmatchedAAAA)
+	_ = parser.SkipAllQuestions()
+	if _, err := parser.AnswerHeader(); err != dnsmessage.ErrSectionDone {
+		t.Fatal("AAAA for unmatched domain must be empty when StripUnmatchedAAAA is true")
+	}
+	specials := buildReply(t, 1, true, dnsmessage.RCodeSuccess,
+		netip.MustParseAddr("100.64.0.1"),
+		netip.MustParseAddr("169.254.1.1"),
+		netip.MustParseAddr("224.0.0.1"),
+		netip.MustParseAddr("8.8.8.8"),
+	)
+	got, _ := ipv4Answers(specials)
+	if len(got) != 1 || got[0].String() != "8.8.8.8" {
+		t.Fatalf("ipv4Answers leaked special address: %v", got)
+	}
+	if bad, _ := ipv4Answers(buildReply(t, 1, true, dnsmessage.RCodeNameError, netip.MustParseAddr("8.8.8.8"))); len(bad) != 0 {
+		t.Fatalf("non-NOERROR response must not yield addresses: %v", bad)
+	}
+}

@@ -4,12 +4,16 @@ package tunnel
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	mrand "math/rand"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"flowcloud-openwrt/internal/netx"
@@ -17,8 +21,10 @@ import (
 	"flowcloud-openwrt/internal/warp"
 )
 
-// MTU fits WARP over mobile and PPPoE uplinks.
-const MTU = 1280
+// MTU fits WARP + AWG3 padding over mobile, L2TP and PPPoE uplinks.
+const MTU = 1240
+
+var probeMutex sync.Mutex
 
 // Kernel is a WARP tunnel carried by kmod-amneziawg.
 type Kernel struct {
@@ -34,11 +40,15 @@ type Kernel struct {
 
 // Supported reports whether the kernel can create AmneziaWG interfaces.
 func Supported() bool {
-	_, err := system.Run("awg", "--version")
-	if err != nil {
+	if _, err := system.Run("awg", "--version"); err != nil {
 		return false
 	}
-	probe := "fcprobe0"
+	probeMutex.Lock()
+	defer probeMutex.Unlock()
+	probe := fmt.Sprintf("fcp%d", os.Getpid()%10000)
+	if system.LinkExists(probe) {
+		_, _ = system.Run("ip", "link", "del", "dev", probe)
+	}
 	if _, err := system.Run("ip", "link", "add", "dev", probe, "type", "amneziawg"); err != nil {
 		return false
 	}
@@ -57,7 +67,22 @@ func (k *Kernel) Ensure(peer *warp.Peer) error {
 	if _, err := system.Run("ip", "link", "set", "dev", k.Device, "mtu", fmt.Sprint(MTU)); err != nil {
 		return err
 	}
-	if _, err := system.Run("ip", "address", "replace", peer.AddressV4.String()+"/32", "dev", k.Device); err != nil {
+	wantAddr := peer.AddressV4.String() + "/32"
+	if out, err := system.Run("ip", "-4", "-o", "address", "show", "dev", k.Device); err == nil {
+		stale := false
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Fields(line)
+			for i := 0; i+1 < len(fields); i++ {
+				if fields[i] == "inet" && fields[i+1] != wantAddr {
+					stale = true
+				}
+			}
+		}
+		if stale {
+			_, _ = system.Run("ip", "-4", "address", "flush", "dev", k.Device)
+		}
+	}
+	if _, err := system.Run("ip", "address", "replace", wantAddr, "dev", k.Device); err != nil {
 		return err
 	}
 	if _, err := system.Run("awg", "set", k.Device, "private-key", k.KeyFile, "fwmark", fmt.Sprintf("0x%x", netx.MarkDirect)); err != nil {
@@ -88,7 +113,14 @@ func (k *Kernel) Apply(peer *warp.Peer, selection warp.Selection, publicKey stri
 		args = append(args, selection.Profile.AWGArgs()...)
 		keepalive := warp.Keepalive(false)
 		if withAWG3 {
-			args = append(args, warp.AWG3Args(k.AWG3, mrand.New(mrand.NewSource(time.Now().UnixNano())))...)
+			var seed [8]byte
+			var s int64
+			if _, err := rand.Read(seed[:]); err == nil {
+				s = int64(binary.LittleEndian.Uint64(seed[:]))
+			} else {
+				s = time.Now().UnixNano()
+			}
+			args = append(args, warp.AWG3Args(k.AWG3, mrand.New(mrand.NewSource(s)))...)
 			keepalive = warp.Keepalive(k.AWG3)
 		}
 		return append(args, "peer", publicKey, "endpoint", selection.Endpoint,
@@ -105,9 +137,24 @@ func (k *Kernel) Apply(peer *warp.Peer, selection warp.Selection, publicKey stri
 	if _, plainErr := system.Run("awg", build(false)...); plainErr != nil {
 		return err
 	}
-	k.noAWG3 = true
-	log.Printf("tunnel %s: awg does not take the AmneziaWG 3 parameters (%v); the tunnel runs without them. Update kmod-amneziawg and amneziawg-tools to 3.x to use them", k.Device, err)
+	if isUnsupportedAWG3Error(err) {
+		k.noAWG3 = true
+		log.Printf("tunnel %s: awg does not take the AmneziaWG 3 parameters (%v); the tunnel runs without them. Update kmod-amneziawg and amneziawg-tools to 3.x to use them", k.Device, err)
+	}
 	return nil
+}
+
+func isUnsupportedAWG3Error(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"unknown", "invalid", "unrecognized", "not supported", "unsupported", "option"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // Remove deletes the device.
@@ -164,6 +211,10 @@ func Ping(ctx context.Context, mark uint32, timeout time.Duration) (time.Duratio
 		return 0, err
 	}
 	defer connection.Close()
+	stopClose := context.AfterFunc(pingContext, func() {
+		_ = connection.Close()
+	})
+	defer stopClose()
 	elapsed := time.Since(started)
 	if deadline, ok := pingContext.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)

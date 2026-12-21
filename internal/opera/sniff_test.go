@@ -25,4 +25,13 @@ func TestSniffHost(t *testing.T) {
 	if host := sniffHost([]byte{0x16, 0x03, 0x01, 0x00}); host != "" {
 		t.Fatalf("garbage gave %q", host)
 	}
+	if host := sniffHost([]byte("NOTHTTP\r\nHost: evil.com\r\n\r\n")); host != "" {
+		t.Fatalf("non-HTTP preamble gave %q", host)
+	}
+	if host := validHost("evil.com\r\nX: 1"); host != "" {
+		t.Fatalf("CRLF host gave %q", host)
+	}
+	if host := validHost("evil.com:443"); host != "" {
+		t.Fatalf("host with colon gave %q", host)
+	}
 }

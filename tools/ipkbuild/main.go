@@ -23,6 +23,7 @@ import (
 func executable(name string) bool {
 	return strings.HasPrefix(name, "usr/bin/") ||
 		strings.HasPrefix(name, "usr/sbin/") ||
+		strings.HasPrefix(name, "usr/libexec/rpcd/") ||
 		strings.HasPrefix(name, "etc/init.d/") ||
 		strings.HasPrefix(name, "etc/uci-defaults/") ||
 		name == "postinst" || name == "prerm" || name == "postrm" || name == "preinst"

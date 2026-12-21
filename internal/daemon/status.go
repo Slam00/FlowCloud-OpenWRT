@@ -62,19 +62,21 @@ type DNSStatus struct {
 }
 
 type Status struct {
-	Running      bool            `json:"running"`
-	Version      string          `json:"version"`
-	StartedAt    int64           `json:"started_at"`
-	UpdatedAt    int64           `json:"updated_at"`
-	KernelAWG    bool            `json:"kernel_amneziawg"`
-	Tunnels      []TunnelStatus  `json:"tunnels"`
-	Sections     []SectionStatus `json:"sections"`
-	ListsUpdated int64           `json:"lists_updated,omitempty"`
-	ListErrors   []string        `json:"list_errors,omitempty"`
-	DNS          DNSStatus       `json:"dns"`
-	Warnings     []string        `json:"warnings,omitempty"`
-	Zapret       *ZapretStatus   `json:"zapret,omitempty"`
-	Error        string          `json:"error,omitempty"`
+	UnmatchedPrimary string          `json:"unmatched_primary,omitempty"`
+	UnmatchedActive  string          `json:"unmatched_active,omitempty"`
+	Running          bool            `json:"running"`
+	Version          string          `json:"version"`
+	StartedAt        int64           `json:"started_at"`
+	UpdatedAt        int64           `json:"updated_at"`
+	KernelAWG        bool            `json:"kernel_amneziawg"`
+	Tunnels          []TunnelStatus  `json:"tunnels"`
+	Sections         []SectionStatus `json:"sections"`
+	ListsUpdated     int64           `json:"lists_updated,omitempty"`
+	ListErrors       []string        `json:"list_errors,omitempty"`
+	DNS              DNSStatus       `json:"dns"`
+	Warnings         []string        `json:"warnings,omitempty"`
+	Zapret           *ZapretStatus   `json:"zapret,omitempty"`
+	Error            string          `json:"error,omitempty"`
 }
 
 // statusBoard guards the status and writes it for `flowcloudd status`.

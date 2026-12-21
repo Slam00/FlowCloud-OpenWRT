@@ -1,5 +1,24 @@
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+if [ "$1" = "remove" ] && [ -f /etc/flowcloud/dnsmasq-backup.json ] && command -v jsonfilter >/dev/null 2>&1; then
+	expected="$(jsonfilter -i /etc/flowcloud/dnsmasq-backup.json -e '@.applied_server' 2>/dev/null)"
+	cur="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)"
+	if [ -n "$expected" ] && [ "$cur" = "$expected" ]; then
+		uci -q delete dhcp.@dnsmasq[0].server
+		for srv in $(jsonfilter -i /etc/flowcloud/dnsmasq-backup.json -e '@.servers[*]' 2>/dev/null); do
+			uci add_list "dhcp.@dnsmasq[0].server=$srv" 2>/dev/null
+		done
+		noresolv="$(jsonfilter -i /etc/flowcloud/dnsmasq-backup.json -e '@.noresolv' 2>/dev/null)"
+		if [ -z "$noresolv" ]; then
+			uci -q delete dhcp.@dnsmasq[0].noresolv
+		else
+			uci set "dhcp.@dnsmasq[0].noresolv=$noresolv" 2>/dev/null
+		fi
+		uci commit dhcp 2>/dev/null
+		/etc/init.d/dnsmasq restart 2>/dev/null
+		rm -f /etc/flowcloud/dnsmasq-backup.json
+	fi
+fi
 # The fw4 include files are gone: reload the firewall without them.
 fw4 -q reload 2>/dev/null
 exit 0

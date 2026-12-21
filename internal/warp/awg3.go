@@ -31,7 +31,7 @@ type awg3Setting struct {
 // The kernel's awg tool takes these names with hyphens only, although its
 // usage text spells some with underscores.
 var awg3Settings = []awg3Setting{
-	{"content-padding-addition", "content_padding_addition", "10-100", "0"},
+	{"content-padding-addition", "content_padding_addition", "10-60", "0"},
 	{"rekey-after-time", "rekey_after_time", "100-120", "0"},
 	{"rekey-timeout", "rekey_timeout", "3-7", "0"},
 	{"reject-after-time", "reject_after_time", "150-180", "0"},

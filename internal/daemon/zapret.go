@@ -113,7 +113,7 @@ func (d *Daemon) runZapret(ctx context.Context, z config.Zapret) {
 
 	start := func(strategy zapret.Strategy) error {
 		args := zapret.Args(filepath.Dir(z.Binary), z.LuaDir, z.Queue, strategy, custom)
-		if err := zapret.Validate(z.Binary, args); err != nil {
+		if err := zapret.Validate(ctx, z.Binary, args); err != nil {
 			return err
 		}
 		process.Start(ctx, args)
@@ -147,6 +147,11 @@ func (d *Daemon) runZapret(ctx context.Context, z config.Zapret) {
 	pickHosts := func() {
 		hosts = nil
 		now := time.Now()
+		for name, expiry := range ignored {
+			if !now.Before(expiry) {
+				delete(ignored, name)
+			}
+		}
 		for _, host := range d.recent.Pick(zapretRecentHosts, zapretRecentAge, func(name string) bool {
 			return testHosts[name] || now.Before(ignored[name])
 		}) {

@@ -2,6 +2,8 @@ package warp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,14 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 )
+
+func newRand() *mrand.Rand {
+	var seed [8]byte
+	if _, err := rand.Read(seed[:]); err == nil {
+		return mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seed[:]))))
+	}
+	return mrand.New(mrand.NewSource(time.Now().UnixNano()))
+}
 
 var errNoRegisteredEndpoint = errors.New("Cloudflare returned no WARP endpoint")
 
@@ -80,6 +90,7 @@ const (
 	// A test URL passes when its body ends or this much arrives: blocks
 	// often freeze a connection after the first 16 KB.
 	siteEnoughBytes = 64 * 1024
+	traceHTTPURL    = "http://1.1.1.1/cdn-cgi/trace"
 	traceURL        = "https://1.1.1.1/cdn-cgi/trace"
 )
 
@@ -88,7 +99,7 @@ const (
 	// WARP endpoint: a TCP handshake through the tunnel proves data flows.
 	ProbeTarget  = "1.1.1.1:443"
 	probeTimeout = 5 * time.Second
-	probeMTU     = 1280
+	probeMTU     = 1240
 )
 
 // AWGArgs returns the `awg set` arguments that apply the profile to a kernel
@@ -129,7 +140,7 @@ func openProbe(peer *Peer, candidate warpCandidate, fwmark uint32, awg3 bool) (*
 	}
 	lines = append(lines, candidate.profile.uapi()...)
 	// Probes test an endpoint with the same obfuscation the tunnel will use.
-	lines = append(lines, awg3UAPI(awg3, mrand.New(mrand.NewSource(time.Now().UnixNano())))...)
+	lines = append(lines, awg3UAPI(awg3, newRand())...)
 	lines = append(lines,
 		"replace_peers=true",
 		"public_key="+KeyHex(peer.PublicKey),
@@ -210,6 +221,10 @@ type pinged struct {
 
 // expectHTTP sends a HEAD and waits for the start of the response.
 func expectHTTP(ctx context.Context, connection net.Conn) error {
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = connection.Close()
+	})
+	defer stopClose()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
@@ -280,7 +295,7 @@ func Select(ctx context.Context, peer *Peer, cache *EndpointCache, opts Options)
 	fast := 0
 	var good []cachedEndpoint
 	for _, entry := range cache.snapshot() {
-		if entry.Sites && !avoided(entry.Colo, opts.AvoidColos) && entry.Endpoint != opts.Exclude {
+		if entry.Sites && !avoided(entry.Colo, opts.AvoidColos) && !avoided(cache.poolColo(entry.Endpoint), opts.AvoidColos) && entry.Endpoint != opts.Exclude {
 			good = append(good, entry)
 		}
 	}
@@ -294,9 +309,13 @@ func Select(ctx context.Context, peer *Peer, cache *EndpointCache, opts Options)
 		}
 		fast++
 		tried[entry.Endpoint] = true
-		selection, _, err := evaluate(ctx, peer, warpCandidate{entry.Endpoint, entry.Profile, sourceCached}, opts, addresses, false)
+		selection, skipped, err := evaluate(ctx, peer, warpCandidate{entry.Endpoint, entry.Profile, sourceCached}, opts, addresses, entry.Colo == "")
 		if err != nil {
 			cache.fail(entry.Endpoint)
+			continue
+		}
+		if skipped {
+			cache.noteColo(selection.Endpoint, selection.Colo)
 			continue
 		}
 		consider(selection)
@@ -326,6 +345,9 @@ func Select(ctx context.Context, peer *Peer, cache *EndpointCache, opts Options)
 	var deferred []warpCandidate
 	for index, entry := range shortlist {
 		if ctx.Err() != nil {
+			if found {
+				return finish()
+			}
 			return Selection{}, ctx.Err()
 		}
 		pending = pending[:0]
@@ -352,6 +374,9 @@ func Select(ctx context.Context, peer *Peer, cache *EndpointCache, opts Options)
 	pending = nil
 	for _, candidate := range deferred {
 		if ctx.Err() != nil {
+			if found {
+				return finish()
+			}
 			return Selection{}, ctx.Err()
 		}
 		if found && best.SitesOK == best.SitesTotal {
@@ -412,7 +437,7 @@ func pingStage(ctx context.Context, peer *Peer, cache *EndpointCache, opts Optio
 	if parallel < 1 {
 		parallel = 1
 	}
-	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+	rng := newRand()
 	candidates := buildWarpCandidates(peer.RegisteredHost, peer.RegisteredPort, cache.snapshot(), rng)
 	if opts.Exclude != "" || len(skip) > 0 {
 		kept := candidates[:0]
@@ -448,13 +473,13 @@ func pingStage(ctx context.Context, peer *Peer, cache *EndpointCache, opts Optio
 		err       error
 	}
 	roundContext, cancel := context.WithCancel(ctx)
-	defer cancel()
 	results := make(chan result, len(candidates))
 	slots := make(chan struct{}, parallel)
 	var workers sync.WaitGroup
-	// The site stage must not start while a ping-stage tunnel can still
-	// handshake with the shared key.
+	// LIFO defer order: cancel() MUST run before workers.Wait() so exiting
+	// early unblocks in-flight probes before waiting for them.
 	defer workers.Wait()
+	defer cancel()
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
@@ -615,30 +640,81 @@ func (t *probeTunnel) httpClient(addresses map[string]string) *http.Client {
 				if resolved, ok := addresses[host]; ok {
 					host = resolved
 				}
-				target, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, port))
-				if err != nil {
-					return nil, err
+				portNum, err := strconv.Atoi(port)
+				if err != nil || portNum <= 0 || portNum > 65535 {
+					return nil, fmt.Errorf("invalid port %q", port)
 				}
+				var ip netip.Addr
+				if parsed, parseErr := netip.ParseAddr(host); parseErr == nil && parsed.Is4() {
+					ip = parsed
+				} else {
+					found, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+					if lookupErr != nil || len(found) == 0 {
+						if lookupErr == nil {
+							lookupErr = fmt.Errorf("no IPv4 address for %s", host)
+						}
+						return nil, lookupErr
+					}
+					ip = found[0]
+				}
+				target := &net.TCPAddr{IP: net.IP(ip.AsSlice()), Port: portNum}
 				return t.net.DialContextTCP(ctx, target)
 			},
 		},
 	}
 }
 
-func traceColo(ctx context.Context, client *http.Client) string {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
-	if err != nil {
-		return ""
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return ""
-	}
-	defer response.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+// ParseTraceColo extracts a 3-letter Cloudflare IATA colo code from a
+// /cdn-cgi/trace response body ("colo=...") or its CF-RAY header ("...-<COLO>").
+func ParseTraceColo(headers http.Header, body []byte) string {
 	for _, line := range strings.Split(string(body), "\n") {
-		if colo, ok := strings.CutPrefix(line, "colo="); ok {
-			return strings.TrimSpace(colo)
+		if colo, ok := strings.CutPrefix(strings.TrimSpace(line), "colo="); ok {
+			if valid := validColo(colo); valid != "" {
+				return valid
+			}
+		}
+	}
+	if headers != nil {
+		if ray := headers.Get("Cf-Ray"); ray != "" {
+			if idx := strings.LastIndexByte(ray, '-'); idx >= 0 {
+				if valid := validColo(ray[idx+1:]); valid != "" {
+					return valid
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func validColo(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 3 {
+		return ""
+	}
+	for i := 0; i < 3; i++ {
+		if s[i] < 'A' || s[i] > 'Z' {
+			return ""
+		}
+	}
+	return s
+}
+
+func traceColo(ctx context.Context, client *http.Client) string {
+	// Plain HTTP first: works on routers before NTP sets the clock (TLS fails
+	// on bad dates), and Cloudflare's 301 still carries CF-RAY: ...-<COLO>.
+	for _, endpoint := range []string{traceHTTPURL, traceURL} {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			continue
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		_ = response.Body.Close()
+		if colo := ParseTraceColo(response.Header, body); colo != "" {
+			return colo
 		}
 	}
 	return ""
@@ -655,6 +731,9 @@ func fetch(ctx context.Context, client *http.Client, target string) error {
 		return shortError(err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnavailableForLegalReasons || response.StatusCode >= 500 {
+		return fmt.Errorf("HTTP %d", response.StatusCode)
+	}
 	read, err := io.CopyN(io.Discard, response.Body, siteEnoughBytes)
 	if err == nil || errors.Is(err, io.EOF) {
 		return nil

@@ -2,6 +2,7 @@ package nft
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -12,7 +13,9 @@ import (
 
 // Contains reports whether a set of the table holds ip.
 func Contains(set string, ip netip.Addr) bool {
-	return exec.Command("nft", "get", "element", "inet", Table, set, "{ "+ip.String()+" }").Run() == nil
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "nft", "get", "element", "inet", Table, set, "{ "+ip.String()+" }").Run() == nil
 }
 
 // Dump returns the elements of the given timeout sets with their remaining
@@ -20,7 +23,9 @@ func Contains(set string, ip netip.Addr) bool {
 func Dump(sets []string) ([]Element, error) {
 	var result []Element
 	for _, set := range sets {
-		output, err := exec.Command("nft", "-j", "list", "set", "inet", Table, set).Output()
+		ctx, cancel := context.WithTimeout(context.Background(), nftCommandTimeout)
+		output, err := exec.CommandContext(ctx, "nft", "-j", "list", "set", "inet", Table, set).Output()
+		cancel()
 		if err != nil {
 			continue
 		}
@@ -89,7 +94,7 @@ func Restore(elements []Element, existing map[string]bool) error {
 		if end > len(kept) {
 			end = len(kept)
 		}
-		if err := Apply(RenderElements(kept[start:end])); err != nil {
+		if err := applyElements(kept[start:end], Apply); err != nil {
 			return err
 		}
 	}

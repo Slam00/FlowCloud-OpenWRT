@@ -77,6 +77,7 @@ func (d *Daemon) operaRoute(tunnel string) func(string, netip.Addr) opera.Route 
 		expires time.Time
 	}
 	var mutex sync.Mutex
+	var cachedState *routing
 	cache := map[netip.Addr]cached{}
 	return func(host string, ip netip.Addr) opera.Route {
 		state := d.routing.Load()
@@ -88,6 +89,10 @@ func (d *Daemon) operaRoute(tunnel string) func(string, netip.Addr) opera.Route 
 		}
 		now := time.Now()
 		mutex.Lock()
+		if cachedState != state {
+			clear(cache)
+			cachedState = state
+		}
 		entry, ok := cache[ip]
 		mutex.Unlock()
 		if ok && now.Before(entry.expires) {
@@ -101,6 +106,10 @@ func (d *Daemon) operaRoute(tunnel string) func(string, netip.Addr) opera.Route 
 			}
 		}
 		mutex.Lock()
+		if cachedState != state {
+			clear(cache)
+			cachedState = state
+		}
 		if len(cache) > 4096 {
 			clear(cache)
 		}
@@ -143,18 +152,35 @@ func (d *Daemon) runOpera(ctx context.Context, t *config.Tunnel) {
 	}
 	client := &opera.Client{Country: t.Country, Mark: netx.TunnelMark(via.Index)}
 	proxy := &opera.Transparent{Port: config.OperaPortBase + t.Index, Client: client, Name: t.Name, Route: d.operaRoute(t.Name)}
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	var proxyWG sync.WaitGroup
+	proxyWG.Add(1)
 	go func() {
-		if err := proxy.Serve(ctx); err != nil {
+		defer proxyWG.Done()
+		if err := proxy.Serve(proxyCtx); err != nil {
 			log.Printf("tunnel %s: transparent proxy: %v", t.Name, err)
 			d.board.tunnel(t.Name, func(status *TunnelStatus) { status.State = "error"; status.Error = err.Error() })
 		}
+	}()
+	defer func() {
+		proxyCancel()
+		proxyWG.Wait()
 	}()
 
 	for ctx.Err() == nil {
 		d.board.tunnel(t.Name, func(status *TunnelStatus) { status.State = "starting"; status.Error = "" })
 		// Without its carrier the dial would go out directly, where Opera
-		// is blocked: wait for it (a WARP tunnel comes up within seconds).
-		for waited := 0; d.board.tunnelState(via.Name) != "up" && waited < 90; waited++ {
+		// is blocked: wait until the carrier tunnel is up.
+		warned := false
+		for waited := 0; d.board.tunnelState(via.Name) != "up"; waited++ {
+			if waited == 90 && !warned {
+				warned = true
+				log.Printf("tunnel %s: still waiting for carrier tunnel %s to come up", t.Name, via.Name)
+				d.board.tunnel(t.Name, func(status *TunnelStatus) {
+					status.State = "down"
+					status.Error = fmt.Sprintf("ожидание базового туннеля %s", via.Name)
+				})
+			}
 			if !sleep(ctx, time.Second) {
 				return
 			}
@@ -226,16 +252,39 @@ func operaExit(ctx context.Context, client *opera.Client) string {
 		return ""
 	}
 	defer raw.Close()
+	stopClose := context.AfterFunc(dialContext, func() {
+		_ = raw.Close()
+	})
+	defer stopClose()
 	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
 	connection := tls.Client(raw, &tls.Config{ServerName: "one.one.one.one"})
 	if _, err := io.WriteString(connection, "GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n"); err != nil {
 		return ""
 	}
+	var headerColo string
 	scanner := bufio.NewScanner(io.LimitReader(connection, 8192))
+	inHeaders := true
 	for scanner.Scan() {
-		if colo, ok := strings.CutPrefix(strings.TrimSpace(scanner.Text()), "colo="); ok {
+		line := strings.TrimSpace(scanner.Text())
+		if inHeaders {
+			if line == "" {
+				inHeaders = false
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(line), "cf-ray:") {
+				if idx := strings.LastIndexByte(line, '-'); idx >= 0 && idx+4 == len(line) {
+					candidate := strings.ToUpper(line[idx+1:])
+					if len(candidate) == 3 && candidate[0] >= 'A' && candidate[0] <= 'Z' &&
+						candidate[1] >= 'A' && candidate[1] <= 'Z' && candidate[2] >= 'A' && candidate[2] <= 'Z' {
+						headerColo = candidate
+					}
+				}
+			}
+			continue
+		}
+		if colo, ok := strings.CutPrefix(line, "colo="); ok && colo != "" {
 			return colo
 		}
 	}
-	return ""
+	return headerColo
 }

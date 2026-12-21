@@ -55,7 +55,9 @@ func diag(runDir, target string, asJSON bool) {
 		resolveContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		addresses, err = net.DefaultResolver.LookupIP(resolveContext, "ip4", host)
 		cancel()
-		if err == nil && len(addresses) > 0 {
+		if err == nil && len(addresses) == 0 {
+			err = fmt.Errorf("no IPv4 address for %s", host)
+		} else if err == nil {
 			report.Address = addresses[0].String()
 		}
 	}

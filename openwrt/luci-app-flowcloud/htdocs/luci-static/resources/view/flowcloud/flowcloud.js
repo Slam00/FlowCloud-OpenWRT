@@ -2,13 +2,19 @@
 'require view';
 'require dom';
 'require form';
-'require fs';
+'require rpc';
 'require poll';
 'require ui';
 'require uci';
 'require tools.widgets as widgets';
 
-var DAEMON = '/usr/bin/flowcloudd';
+var callStatus = rpc.declare({ object: 'luci.flowcloud', method: 'status', expect: {} });
+var callPresets = rpc.declare({ object: 'luci.flowcloud', method: 'presets', expect: { presets: [] } });
+var callLog = rpc.declare({ object: 'luci.flowcloud', method: 'log', expect: { log: '' } });
+var callDiag = rpc.declare({ object: 'luci.flowcloud', method: 'diag', params: [ 'target' ], expect: {} });
+var callWarpSwitch = rpc.declare({ object: 'luci.flowcloud', method: 'warp_switch', params: [ 'name' ], expect: {} });
+var callUpdateLists = rpc.declare({ object: 'luci.flowcloud', method: 'update_lists', expect: {} });
+var callRestart = rpc.declare({ object: 'luci.flowcloud', method: 'restart', expect: {} });
 
 var STATE_LABELS = {
 	starting: _('Запуск'),
@@ -60,6 +66,12 @@ function validateURL(sectionId, value) {
 	if (!value || /^https?:\/\/[^\s]+$/.test(value))
 		return true;
 	return _('Нужна ссылка http:// или https://');
+}
+
+function validateListURL(sectionId, value) {
+	if (!value || /^https:\/\/[^\s]+$/.test(value))
+		return true;
+	return _('Нужна ссылка https://');
 }
 
 function badge(text, color) {
@@ -192,6 +204,12 @@ function renderSummary(status) {
 			t.error && t.state != 'up' ? E('span', { 'style': 'color:#c94141;font-size:90%' }, '!') : ''
 		]);
 	});
+	if (status.unmatched_primary) {
+		chips.push(chip(_('Вне секций'), [
+			badge(status.unmatched_active || _('нет связи'), !status.unmatched_active ? '#c94141' :
+				(status.unmatched_active == status.unmatched_primary ? '#2e9a5b' : '#c98a14'))
+		]));
+	}
 	var z = status.zapret;
 	if (z && z.active) {
 		var state = ZAPRET_STATES[z.state] || [ z.state, '#888' ];
@@ -350,7 +368,8 @@ var TabbedSection = form.TypedSection.extend({
 			return sectionEl;
 		var group = E('div', { 'class': 'cbi-section-node-tabbed' });
 		cfgsections.forEach(function(sid) {
-			var node = sectionEl.querySelector('.cbi-section-node[data-section-id="' + sid + '"]');
+			var escaped = (window.CSS && CSS.escape) ? CSS.escape(sid) : sid.replace(/["\\]/g, '\\$&');
+			var node = sectionEl.querySelector('.cbi-section-node[data-section-id="' + escaped + '"]');
 			if (!node)
 				return;
 			var heading = node.previousElementSibling;
@@ -385,8 +404,8 @@ var ContentSection = form.NamedSection.extend({
 return view.extend({
 	load: function() {
 		return Promise.all([
-			fs.exec_direct(DAEMON, [ 'presets' ], 'json').catch(function() { return []; }),
-			fs.exec_direct(DAEMON, [ 'status', '-json' ], 'json').catch(function() { return null; }),
+			callPresets().catch(function() { return []; }),
+			callStatus().catch(function() { return null; }),
 			uci.load('flowcloud')
 		]);
 	},
@@ -443,15 +462,15 @@ return view.extend({
 			_('IPv4-адреса и подсети, например 149.154.160.0/20. Маршрутизируются сразу, без DNS.'));
 		o.rows = 5;
 		o.wrap = 'off';
-		o.validate = validateEntries(function(token) { return IPV4_RE.test(token) || token.indexOf(':') >= 0; }, _('адреса'));
+		o.validate = validateEntries(function(token) { return IPV4_RE.test(token); }, _('IPv4-адреса'));
 
 		o = s.option(form.DynamicList, 'remote_domain_lists', _('Ссылки на списки доменов'),
-			_('Текстовые списки по ссылке: один домен на строку.'));
-		o.validate = validateURL;
+			_('Текстовые списки по ссылке https://: один домен на строку.'));
+		o.validate = validateListURL;
 
 		o = s.option(form.DynamicList, 'remote_subnet_lists', _('Ссылки на списки подсетей'),
-			_('Текстовые списки по ссылке: один адрес или подсеть на строку.'));
-		o.validate = validateURL;
+			_('Текстовые списки по ссылке https://: один IPv4-адрес или подсеть на строку.'));
+		o.validate = validateListURL;
 
 		/* Tunnels */
 		s = m.section(TabbedSection, 'tunnel', _('Туннели'),
@@ -478,7 +497,13 @@ return view.extend({
 		o = s.option(form.Value, 'device', _('Имя устройства'),
 			_('Устройство AmneziaWG, которое создаст FlowCloud (до 15 символов).'));
 		o.placeholder = 'fcwarp';
-		o.datatype = 'and(maxlength(15),minlength(1))';
+		o.validate = function(sid, value) {
+			if (!value)
+				return true;
+			if (value == '.' || value == '..' || !/^[a-zA-Z0-9_.-]{1,15}$/.test(value))
+				return _('Допустимы латиница, цифры, «_», «-», «.» (1–15 символов, кроме . и ..)');
+			return true;
+		};
 		o.depends('type', 'warp');
 
 		o = s.option(form.Value, 'probe_parallel', _('Проверять одновременно'),
@@ -506,6 +531,12 @@ return view.extend({
 
 		o = s.option(form.Flag, 'awg3', _('Маскировка AmneziaWG 3'),
 			_('Дополнительные пакеты-приманки перед рукопожатием (I2–I5), случайная набивка пакетов с данными, случайный размер рукопожатия и разброс таймингов — трафик меньше похож на WireGuard. Сервер WARP эти параметры принимает. Выключите, если WARP перестанет подключаться.'));
+		o.default = '1';
+		o.rmempty = false;
+		o.depends('type', 'warp');
+
+		o = s.option(form.Flag, 'masque', _('Резерв MASQUE (H3/H2)'),
+			_('Если AmneziaWG недоступен или UDP заблокирован провайдером, туннель переключится на Cloudflare MASQUE (HTTP/3 или HTTP/2). Требуется kmod-tun (/dev/net/tun).'));
 		o.default = '1';
 		o.rmempty = false;
 		o.depends('type', 'warp');
@@ -548,6 +579,8 @@ return view.extend({
 		o = s.option(form.Flag, 'fail_closed', _('Не пускать мимо туннеля'),
 			_('Если туннель недоступен, трафик его секций блокируется, а не идёт напрямую.'));
 		o.default = '0';
+		o.depends('type', 'warp');
+		o.depends('type', 'interface');
 
 		/* zapret2 */
 		s = m.section(form.NamedSection, 'zapret', 'zapret', _('zapret2'),
@@ -595,6 +628,25 @@ return view.extend({
 		o = s.option(form.Flag, 'enabled', _('Включить FlowCloud'));
 		o.rmempty = false;
 
+		o = s.option(form.ListValue, 'unmatched_tunnel', _('Трафик вне секций'),
+			_('Маршрут для новых IPv4-соединений из локальной сети, которые не попали ни в одну секцию. Локальные адреса и трафик самого роутера исключены.'));
+		o.value('', _('Напрямую'));
+		o.rmempty = true;
+		var backup = s.option(form.DynamicList, 'unmatched_backup', _('Резервные туннели'),
+			_('Проверяются по порядку. Основной туннель в списке пропускается. Если нет доступных туннелей, новые соединения вне секций блокируются. При выборе прямого маршрута резерв не используется.'));
+		uci.sections('flowcloud', 'tunnel').forEach(function(t) {
+			if (t.type == 'opera')
+				return;
+			var label = t['.name'] + (t.type == 'interface' ? ' (' + (t.interface || '?') + ')' : ' (WARP)');
+			o.value(t['.name'], label);
+			backup.value(t['.name'], label);
+		});
+		backup.validate = function(sid, name) {
+			if (!name || (backup.keylist || []).indexOf(name) >= 0)
+				return true;
+			return _('Выберите существующий туннель WARP или интерфейс.');
+		};
+
 		o = s.option(form.Flag, 'dnsmasq_integration', _('Перенаправить DNS роутера'),
 			_('dnsmasq будет отправлять запросы в FlowCloud: так отслеживаются домены из секций. Предыдущие настройки DNS восстанавливаются при остановке. Не включайте одновременно с podkop.'));
 		o.rmempty = false;
@@ -635,9 +687,9 @@ return view.extend({
 
 		/* Diagnostics */
 		var warpSwitch = function(name) {
-			return fs.exec(DAEMON, [ 'warp-switch', name ]).then(function(result) {
-				if (result.code != 0)
-					throw new Error(result.stderr || result.stdout || _('ошибка'));
+			return callWarpSwitch(name).then(function(result) {
+				if (!result || result.code != 0)
+					throw new Error((result && result.error) || _('ошибка'));
 				ui.addNotification(null, E('p', _('Туннель %s ищет другой сервер WARP. Новый сервер появится в таблице через 10–30 секунд.').format(name)), 'info');
 			}).catch(function(err) {
 				ui.addNotification(null, E('p', _('Не удалось сменить сервер: %s').format(err.message || err)), 'danger');
@@ -663,8 +715,8 @@ return view.extend({
 			var target = diagInput.value.trim();
 			if (!target)
 				return;
-			dom.content(diagResult, E('p', { 'class': 'spinning' }, _('Проверяю %s по всем маршрутам… до 15 секунд').format(target)));
-			return fs.exec_direct(DAEMON, [ 'diag', '-json', target ], 'json').then(function(report) {
+			dom.content(diagResult, E('p', { 'class': 'spinning' }, _('Проверяю %s по всем маршрутам… до 30 секунд').format(target)));
+			return callDiag(target).then(function(report) {
 				dom.content(diagResult, renderDiag(report));
 			}).catch(function(err) {
 				dom.content(diagResult, E('div', { 'style': 'color:#c94141' }, err.message || String(err)));
@@ -679,8 +731,8 @@ return view.extend({
 
 		var logNode = E('pre', { 'style': 'max-height:24em;overflow:auto;font-size:85%;white-space:pre-wrap;display:none' });
 		var showLog = function() {
-			return fs.exec_direct('/sbin/logread', [ '-e', 'flowcloud' ]).then(function(text) {
-				var lines = (text || '').trim().split('\n');
+			return callLog().then(function(text) {
+				var lines = (text || '').trim().split('\n').filter(Boolean);
 				logNode.textContent = lines.slice(-150).reverse().join('\n') || _('Журнал пуст');
 				logNode.style.display = '';
 			}).catch(function(err) {
@@ -689,7 +741,7 @@ return view.extend({
 			});
 		};
 
-		s = m.section(ContentSection, 'settings', 'diagnostics', _('Диагностика'));
+		s = m.section(ContentSection, 'diagnostics', 'diagnostics', _('Диагностика'));
 		s.content = [
 			detailsNode,
 			E('h3', {}, _('Проверка адреса')),
@@ -710,8 +762,12 @@ return view.extend({
 			E('button', {
 				'class': 'cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(this, function() {
-					return fs.exec(DAEMON, [ 'update-lists' ]).then(function() {
+					return callUpdateLists().then(function(result) {
+						if (!result || result.code != 0)
+							throw new Error((result && result.error) || _('ошибка'));
 						ui.addNotification(null, E('p', _('Обновление списков запущено.')), 'info');
+					}).catch(function(err) {
+						ui.addNotification(null, E('p', _('Не удалось обновить списки: %s').format(err.message || err)), 'danger');
 					});
 				})
 			}, _('Обновить списки')),
@@ -719,13 +775,19 @@ return view.extend({
 			E('button', {
 				'class': 'cbi-button cbi-button-neutral',
 				'click': ui.createHandlerFn(this, function() {
-					return fs.exec('/etc/init.d/flowcloud', [ 'restart' ]);
+					return callRestart().then(function(result) {
+						if (!result || result.code != 0)
+							throw new Error((result && result.error) || _('ошибка'));
+						ui.addNotification(null, E('p', _('Служба перезапущена.')), 'info');
+					}).catch(function(err) {
+						ui.addNotification(null, E('p', _('Не удалось перезапустить службу: %s').format(err.message || err)), 'danger');
+					});
 				})
 			}, _('Перезапустить службу'))
 		]);
 
 		poll.add(function() {
-			return fs.exec_direct(DAEMON, [ 'status', '-json' ], 'json').then(function(status) {
+			return callStatus().then(function(status) {
 				var target = document.getElementById('flowcloud-status');
 				if (target)
 					dom.content(target, renderSummary(status));

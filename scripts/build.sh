@@ -49,7 +49,7 @@ for target in "${TARGETS[@]}"; do
 	cp "$binary" "$root/usr/bin/flowcloudd"
 	build/ipkbuild -data "$root" -control openwrt/flowcloud/control \
 		-package flowcloud -version "$PKG_VERSION" -arch "$arch" \
-		-depends "libc, nftables-json | nftables-nojson, ip-tiny | ip-full" \
+		-depends "libc, nftables-json, ip-tiny | ip-full" \
 		-description "Routes selected domains and subnets through WARP and other tunnels" \
 		-out "$DIST/flowcloud_${PKG_VERSION}_${arch}.ipk"
 done
@@ -70,5 +70,5 @@ for file in "$DIST"/flowcloud_"${PKG_VERSION}"_*.ipk; do
 	cp "$file" "$DIST/flowcloud_${arch}"
 done
 
-( cd "$DIST" && sha256sum *.ipk > SHA256SUMS )
+( cd "$DIST" && sha256sum -b *.ipk > SHA256SUMS )
 ls -l "$DIST"

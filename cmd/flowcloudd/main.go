@@ -153,8 +153,13 @@ func signalDaemon(runDir string, sig syscall.Signal) {
 		os.Exit(1)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
+	if err != nil || pid <= 1 {
 		fmt.Fprintln(os.Stderr, "invalid pid file")
+		os.Exit(1)
+	}
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || !strings.Contains(string(cmdline), "flowcloudd") {
+		fmt.Fprintln(os.Stderr, "flowcloudd is not running (stale pid file)")
 		os.Exit(1)
 	}
 	if err := syscall.Kill(pid, sig); err != nil {
@@ -192,6 +197,13 @@ func status(runDir string, asJSON bool) {
 	}
 	for _, warning := range s.Warnings {
 		fmt.Printf("warning: %s\n", warning)
+	}
+	if s.UnmatchedPrimary != "" {
+		active := s.UnmatchedActive
+		if active == "" {
+			active = "blocked"
+		}
+		fmt.Printf("Unmatched LAN: %s (primary: %s)\n", active, s.UnmatchedPrimary)
 	}
 	fmt.Println("\nTunnels:")
 	for _, t := range s.Tunnels {

@@ -45,9 +45,10 @@ type Account struct {
 	PeerPublicKey  string `json:"peer_public_key"`
 	AddressV4      string `json:"address_v4"`
 	AddressV6      string `json:"address_v6"`
-	RegisteredHost string `json:"registered_host,omitempty"`
-	RegisteredPort int    `json:"registered_port,omitempty"`
-	CreatedAt      int64  `json:"created_at"`
+	RegisteredHost string        `json:"registered_host,omitempty"`
+	RegisteredPort int           `json:"registered_port,omitempty"`
+	CreatedAt      int64         `json:"created_at"`
+	Masque         *MasqueConfig `json:"masque,omitempty"`
 }
 
 // Peer is everything needed to build a tunnel to any WARP endpoint.
@@ -194,6 +195,7 @@ func registerAt(ctx context.Context, host string) (*Account, error) {
 		return nil, err
 	}
 	client := apiClient(host, addresses)
+	defer client.CloseIdleConnections()
 	baseURL := "https://" + host + apiPath
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL, bytes.NewReader(payload))
 	if err != nil {
@@ -245,41 +247,63 @@ func setHeaders(request *http.Request) {
 	request.Header.Set("Content-Type", "application/json")
 }
 
-// resolveIPv4 asks dns.google over HTTPS, so a poisoned local resolver cannot
-// redirect the registration.
+// resolveIPv4 asks DNS-over-HTTPS (with direct marked bootstrap), so a
+// poisoned local resolver cannot redirect the registration.
 func resolveIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
-	client := netx.DirectHTTPClient(10 * time.Second)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://dns.google/resolve?name="+url.QueryEscape(host)+"&type=A", nil)
-	if err != nil {
-		return nil, err
+	client := netx.DirectHTTPClientWithBootstrap(10*time.Second, []string{"1.1.1.1:53", "8.8.8.8:53"})
+	defer client.CloseIdleConnections()
+	endpoints := []string{
+		"https://1.1.1.1/dns-query?name=" + url.QueryEscape(host) + "&type=A",
+		"https://dns.google/resolve?name=" + url.QueryEscape(host) + "&type=A",
 	}
-	request.Header.Set("Accept", "application/dns-json")
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("resolve %s through DNS-over-HTTPS: %w", host, err)
-	}
-	defer response.Body.Close()
-	var resolved struct {
-		Status int `json:"Status"`
-		Answer []struct {
-			Type uint16 `json:"type"`
-			Data string `json:"data"`
-		} `json:"Answer"`
-	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&resolved); err != nil {
-		return nil, err
-	}
-	var addresses []netip.Addr
-	for _, answer := range resolved.Answer {
-		if address, err := netip.ParseAddr(strings.TrimSpace(answer.Data)); err == nil && answer.Type == 1 && address.Is4() {
-			addresses = append(addresses, address)
+	var lastErr error
+	for _, endpoint := range endpoints {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			lastErr = err
+			continue
 		}
+		request.Header.Set("Accept", "application/dns-json")
+		response, err := client.Do(request)
+		if err != nil {
+			lastErr = fmt.Errorf("resolve %s through DNS-over-HTTPS: %w", host, err)
+			continue
+		}
+		var resolved struct {
+			Status int `json:"Status"`
+			Answer []struct {
+				Type uint16 `json:"type"`
+				Data string `json:"data"`
+			} `json:"Answer"`
+		}
+		statusCode := response.StatusCode
+		decodeErr := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&resolved)
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		_ = response.Body.Close()
+		if statusCode != http.StatusOK {
+			lastErr = fmt.Errorf("resolve %s: HTTP %d", host, statusCode)
+			continue
+		}
+		if decodeErr != nil {
+			lastErr = decodeErr
+			continue
+		}
+		if resolved.Status != 0 {
+			lastErr = fmt.Errorf("resolve %s: DNS status %d", host, resolved.Status)
+			continue
+		}
+		var addresses []netip.Addr
+		for _, answer := range resolved.Answer {
+			if address, err := netip.ParseAddr(strings.TrimSpace(answer.Data)); err == nil && answer.Type == 1 && address.Is4() {
+				addresses = append(addresses, address)
+			}
+		}
+		if len(addresses) > 0 {
+			return addresses, nil
+		}
+		lastErr = fmt.Errorf("no IPv4 address for %s", host)
 	}
-	if len(addresses) == 0 {
-		return nil, fmt.Errorf("no IPv4 address for %s", host)
-	}
-	return addresses, nil
+	return nil, lastErr
 }
 
 // apiClient pins the API host to the addresses resolved over DoH and keeps
@@ -287,7 +311,7 @@ func resolveIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
 func apiClient(host string, addresses []netip.Addr) *http.Client {
 	dialer := netx.MarkedDialer(netx.MarkDirect, 10*time.Second)
 	transport := &http.Transport{
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12},
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout: 10 * time.Second,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			name, port, err := net.SplitHostPort(address)

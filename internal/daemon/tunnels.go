@@ -169,7 +169,12 @@ func (d *Daemon) runWarp(ctx context.Context, t *config.Tunnel) {
 	d.tunnelDown(t, "starting", "")
 
 	if !tunnel.Supported() {
-		d.tunnelDown(t, "error", "kmod-amneziawg and amneziawg-tools are required for WARP tunnels")
+		if t.Masque && tunnel.MasqueSupported() {
+			log.Printf("tunnel %s: kmod-amneziawg unavailable; falling back to MASQUE H3/H2", t.Name)
+			d.runWarpMasqueLoop(ctx, t, accountPath)
+			return
+		}
+		d.tunnelDown(t, "error", "kmod-amneziawg and amneziawg-tools (or kmod-tun for MASQUE) are required for WARP tunnels")
 		return
 	}
 
@@ -337,14 +342,24 @@ func (d *Daemon) runWarp(ctx context.Context, t *config.Tunnel) {
 		announce(selection, reason+"; no traffic yet")
 		return selection, false, nil
 	}
-	go d.keepBackupsWarm(ctx, t.Name, backups,
-		func(checkContext context.Context, backup warp.Selection) error {
-			probeMutex.Lock()
-			defer probeMutex.Unlock()
-			_, err := warp.Check(checkContext, probePeer, backup, netx.MarkDirect, t.AWG3)
-			return err
-		},
-		selectBest)
+	backupCtx, backupCancel := context.WithCancel(ctx)
+	var backupWG sync.WaitGroup
+	backupWG.Add(1)
+	go func() {
+		defer backupWG.Done()
+		d.keepBackupsWarm(backupCtx, t.Name, backups,
+			func(checkContext context.Context, backup warp.Selection) error {
+				probeMutex.Lock()
+				defer probeMutex.Unlock()
+				_, err := warp.Check(checkContext, probePeer, backup, netx.MarkDirect, t.AWG3)
+				return err
+			},
+			selectBest)
+	}()
+	defer func() {
+		backupCancel()
+		backupWG.Wait()
+	}()
 	switchRequests, unregister := d.switchChannel(t.Name)
 	defer unregister()
 
@@ -374,7 +389,17 @@ func (d *Daemon) runWarp(ctx context.Context, t *config.Tunnel) {
 			if ctx.Err() != nil {
 				return
 			}
+			backups.setCurrent("")
 			log.Printf("tunnel %s: %v", t.Name, err)
+			if t.Masque && tunnel.MasqueSupported() {
+				log.Printf("tunnel %s: AmneziaWG selection failed; trying MASQUE H3/H2 fallback", t.Name)
+				if d.runWarpMasqueOnce(ctx, t, accountPath) {
+					continue
+				}
+				if ctx.Err() != nil {
+					return
+				}
+			}
 			d.tunnelDown(t, "down", err.Error())
 			if !sleep(ctx, retryDelay) {
 				return
@@ -651,7 +676,7 @@ func (d *Daemon) pauseWatching(ctx context.Context, t *config.Tunnel, mark uint3
 			samples = samples[1:]
 		}
 		first := samples[0]
-		if now.at.Sub(first.at) < stallWindow-stallTick/2 || now.rx != first.rx || now.tx-first.tx < stallMinSent {
+		if now.at.Sub(first.at) < stallWindow-stallTick/2 || now.rx != first.rx || now.tx < first.tx || now.tx-first.tx < stallMinSent {
 			continue
 		}
 		stalled := true
@@ -829,4 +854,167 @@ func (d *Daemon) runInterface(ctx context.Context, t *config.Tunnel) {
 			return
 		}
 	}
+}
+
+func (d *Daemon) loadOrRegisterMasque(ctx context.Context, t *config.Tunnel, accountPath string) (*warp.MasqueConfig, error) {
+	account, err := warp.LoadAccount(accountPath)
+	if err != nil {
+		account, err = d.loadOrRegister(ctx, t, accountPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if account.Masque != nil && account.Masque.Available() {
+		return account.Masque, nil
+	}
+	d.board.tunnel(t.Name, func(status *TunnelStatus) { status.State = "registering" })
+	regCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	masqueCfg, err := warp.RegisterMasque(regCtx)
+	if err != nil {
+		return nil, err
+	}
+	account.Masque = masqueCfg
+	if err := warp.SaveAccount(accountPath, account); err != nil {
+		return nil, err
+	}
+	log.Printf("tunnel %s: MASQUE device registered", t.Name)
+	return masqueCfg, nil
+}
+
+func (d *Daemon) runWarpMasqueLoop(ctx context.Context, t *config.Tunnel, accountPath string) {
+	for ctx.Err() == nil {
+		started := time.Now()
+		ok := d.runWarpMasqueOnce(ctx, t, accountPath)
+		if ctx.Err() != nil {
+			return
+		}
+		if !ok || time.Since(started) < 15*time.Second {
+			if !sleep(ctx, retryDelay) {
+				return
+			}
+		}
+	}
+}
+
+// runWarpMasqueOnce connects over MASQUE H3/H2 via /dev/net/tun and keeps it
+// up until it fails or ctx ends. Returns true if a session was established.
+func (d *Daemon) runWarpMasqueOnce(ctx context.Context, t *config.Tunnel, accountPath string) bool {
+	mark := netx.TunnelMark(t.Index)
+	masqueCfg, err := d.loadOrRegisterMasque(ctx, t, accountPath)
+	if err != nil {
+		log.Printf("tunnel %s: MASQUE register: %v", t.Name, err)
+		d.tunnelDown(t, "down", "MASQUE: "+err.Error())
+		return false
+	}
+	addr, err := masqueCfg.LocalAddressV4()
+	if err != nil {
+		d.tunnelDown(t, "error", err.Error())
+		return false
+	}
+	d.board.tunnel(t.Name, func(status *TunnelStatus) { status.State = "selecting"; status.Error = "" })
+
+	var session *warp.MasqueSession
+	var chosen warp.MasqueCandidate
+	var lastErr error
+	for _, candidate := range warp.MasqueCandidates(nil) {
+		if ctx.Err() != nil {
+			return false
+		}
+		s, dialErr := warp.DialMasque(ctx, masqueCfg, candidate, netx.MarkDirect)
+		if dialErr != nil {
+			lastErr = dialErr
+			continue
+		}
+		session = s
+		chosen = candidate
+		break
+	}
+	if session == nil {
+		// Refresh peer SPKI key once on total dial failure in case Cloudflare rotated it.
+		if refreshed, changed, rerr := warp.RefreshMasquePeerKey(ctx, masqueCfg); rerr == nil && changed {
+			if acc, aerr := warp.LoadAccount(accountPath); aerr == nil {
+				acc.Masque = refreshed
+				_ = warp.SaveAccount(accountPath, acc)
+				log.Printf("tunnel %s: MASQUE peer public key refreshed", t.Name)
+			}
+		}
+		if lastErr == nil {
+			lastErr = errors.New("no MASQUE endpoint answered")
+		}
+		log.Printf("tunnel %s: MASQUE fallback failed: %v", t.Name, lastErr)
+		return false
+	}
+	_ = nft.SetReplyMSS(mark, tunnel.MTU)
+	d.setBypass(t.Name, endpointPrefixes([]string{chosen.Endpoint}))
+	dev, err := tunnel.OpenMasqueDevice(t.Device, addr, session)
+	if err != nil {
+		session.Close()
+		log.Printf("tunnel %s: MASQUE TUN: %v", t.Name, err)
+		d.tunnelDown(t, "error", err.Error())
+		return false
+	}
+	defer dev.Close()
+	if err := route.SetDevice(t.Index, t.Device, t.FailClosed); err != nil {
+		d.tunnelDown(t, "error", err.Error())
+		return false
+	}
+	if !carries(ctx, mark) {
+		log.Printf("tunnel %s: MASQUE %s (%s) carried no traffic", t.Name, chosen.Transport, chosen.Endpoint)
+		d.tunnelDown(t, "down", fmt.Sprintf("MASQUE %s (%s): нет трафика", chosen.Transport, chosen.Endpoint))
+		return false
+	}
+	log.Printf("tunnel %s: connected via %s %s", t.Name, chosen.Transport, chosen.Endpoint)
+	d.board.tunnel(t.Name, func(status *TunnelStatus) {
+		status.State = "up"
+		status.Endpoint = chosen.Endpoint
+		status.Profile = chosen.Transport
+		status.Source = "masque"
+		status.Error = ""
+		status.Switches++
+	})
+	failures := 0
+	for ctx.Err() == nil {
+		select {
+		case <-dev.Done():
+			log.Printf("tunnel %s: MASQUE %s disconnected", t.Name, chosen.Transport)
+			return true
+		default:
+		}
+		rtt, pingErr := tunnel.Ping(ctx, mark, pingTimeout)
+		if ctx.Err() != nil {
+			return true
+		}
+		d.board.tunnel(t.Name, func(status *TunnelStatus) {
+			status.CheckedAt = time.Now().Unix()
+			if pingErr == nil {
+				status.State = "up"
+				status.PingMs = max(rtt.Milliseconds(), 1)
+				status.Error = ""
+			} else {
+				status.PingMs = -1
+				status.Error = pingErr.Error()
+			}
+		})
+		if pingErr != nil {
+			failures++
+			if failures >= failedPings {
+				return true
+			}
+		} else {
+			failures = 0
+		}
+		timer := time.NewTimer(t.HealthInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return true
+		case <-dev.Done():
+			timer.Stop()
+			log.Printf("tunnel %s: MASQUE %s disconnected", t.Name, chosen.Transport)
+			return true
+		case <-timer.C:
+		}
+	}
+	return true
 }

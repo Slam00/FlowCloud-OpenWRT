@@ -25,7 +25,7 @@ restart() {
 	mkdir -p /var/run/flowcloud
 	touch /var/run/flowcloud/restarting
 	stop
-	start
+	start || rm -f /var/run/flowcloud/restarting
 }
 
 reload_service() {

@@ -20,7 +20,11 @@ func httpHost(data []byte) string {
 	if end < 0 {
 		end = len(text)
 	}
-	for _, line := range strings.Split(text[:end], "\r\n")[1:] {
+	lines := strings.Split(text[:end], "\r\n")
+	if len(lines) < 2 || !isHTTPRequestLine(lines[0]) {
+		return ""
+	}
+	for _, line := range lines[1:] {
 		name, value, ok := strings.Cut(line, ":")
 		if ok && strings.EqualFold(strings.TrimSpace(name), "host") {
 			host := strings.TrimSpace(value)
@@ -31,6 +35,15 @@ func httpHost(data []byte) string {
 		}
 	}
 	return ""
+}
+
+func isHTTPRequestLine(line string) bool {
+	for _, method := range []string{"GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT "} {
+		if strings.HasPrefix(line, method) {
+			return strings.Contains(line, " HTTP/")
+		}
+	}
+	return false
 }
 
 // tlsServerName parses the SNI of a TLS ClientHello in one record.
@@ -95,7 +108,17 @@ func tlsServerName(data []byte) string {
 
 func validHost(host string) string {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if host == "" || len(host) > 253 || strings.ContainsAny(host, " /\\@") {
+	if host == "" || len(host) > 253 {
+		return ""
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '.' && c != '-' {
+			return ""
+		}
+	}
+	if strings.HasPrefix(host, ".") || strings.HasPrefix(host, "-") || strings.Contains(host, "..") {
 		return ""
 	}
 	return host

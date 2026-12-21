@@ -76,7 +76,7 @@ func LinkExists(device string) bool {
 // InterfaceBytes reads a device's received and sent byte counters from
 // sysfs: cheap enough to poll every few seconds, no process started.
 func InterfaceBytes(device string) (rx, tx uint64, ok bool) {
-	if device == "" || strings.ContainsAny(device, "/.") {
+	if device == "" || device == "." || device == ".." || strings.ContainsAny(device, "/\\\x00") {
 		return 0, 0, false
 	}
 	read := func(name string) (uint64, bool) {

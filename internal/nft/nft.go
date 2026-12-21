@@ -6,12 +6,14 @@ package nft
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/netip"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"flowcloud-openwrt/internal/netx"
@@ -35,8 +37,12 @@ type Rule struct {
 type Ruleset struct {
 	SourceInterfaces []string
 	RouteRouter      bool
-	// Bypass are destinations that must never be tunnelled: tunnel endpoints
-	// and the WARP pools (otherwise encrypted packets would loop).
+	// A non-nil slice enables the last LAN rule, even if all candidates are disabled.
+	Unmatched []uint32
+	// TunnelMarks ensures mss_reply_<mark> exists for every running tunnel,
+	// including Opera carrier ("via") tunnels that no section references directly.
+	TunnelMarks []uint32
+	// Bypass contains the current tunnel endpoints, including the WARP peer.
 	Bypass []netip.Prefix
 	Rules  []Rule
 	// DNSTimeout is the default lifetime of IPs learned from DNS.
@@ -79,9 +85,12 @@ func prefixList(prefixes []netip.Prefix) string {
 		}
 		return sorted[i].Bits() < sorted[j].Bits()
 	})
-	parts := make([]string, len(sorted))
+	parts := make([]string, 0, len(sorted))
 	for index, prefix := range sorted {
-		parts[index] = prefix.String()
+		if index > 0 && sorted[index-1] == prefix {
+			continue
+		}
+		parts = append(parts, prefix.String())
 	}
 	return strings.Join(parts, ", ")
 }
@@ -118,6 +127,14 @@ func (r Ruleset) Render() string {
 			marks[rule.Mark] = true
 		}
 	}
+	for _, mark := range r.Unmatched {
+		marks[mark] = true
+	}
+	for _, mark := range r.TunnelMarks {
+		if mark != 0 {
+			marks[mark] = true
+		}
+	}
 	sortedMarks := make([]uint32, 0, len(marks))
 	for mark := range marks {
 		sortedMarks = append(sortedMarks, mark)
@@ -140,25 +157,41 @@ func (r Ruleset) Render() string {
 	}
 	b.WriteString("\t}\n")
 
+	if r.Unmatched != nil {
+		b.WriteString("\tchain unmatched { counter drop; }\n")
+	}
 	b.WriteString("\tchain prerouting {\n\t\ttype filter hook prerouting priority mangle; policy accept;\n")
 	if len(r.SourceInterfaces) > 0 {
 		fmt.Fprintf(&b, "\t\tiifname != { %s } return\n", quoteList(r.SourceInterfaces))
 	}
 	fmt.Fprintf(&b, "\t\tmeta mark and %s != 0 return\n", mask)
-	b.WriteString("\t\tmeta nfproto ipv4 jump classify\n\t}\n")
+	b.WriteString("\t\tmeta nfproto ipv4 jump classify\n")
+	if r.Unmatched != nil {
+		// Only new LAN flows that no section claimed. Router-originated traffic
+		// (including tunnel setup) must never be captured by this last rule.
+		fmt.Fprintf(&b, "\t\tmeta mark and %s != 0 return\n", mask)
+		b.WriteString("\t\tmeta nfproto ipv4 ct state new ip daddr != @bypass fib daddr type unicast ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } jump unmatched\n")
+		// Drop unmatched global unicast IPv6 from LAN so dual-stack clients fall
+		// back to IPv4 through the unmatched tunnel (or fail closed) instead of leaking.
+		b.WriteString("\t\tmeta nfproto ipv6 ct state new fib daddr type unicast ip6 daddr != { ::1/128, fc00::/7, fe80::/10, ff00::/8 } counter drop\n")
+	}
+	b.WriteString("\t}\n")
 
+	isTunnelMark := func(mark uint32) bool {
+		return mark != 0 && mark != netx.MarkDirect && mark != netx.MarkZapret
+	}
 	for _, mark := range sortedMarks {
-		if mark != netx.MarkDirect {
+		if isTunnelMark(mark) {
 			fmt.Fprintf(&b, "\tchain %s {}\n", replyMSSChain(mark))
 		}
 	}
 	// The outgoing path already has the tunnel route and its MTU. The reply
 	// is routed to the LAN, so use the original connection's tunnel instead.
 	b.WriteString("\tchain forward {\n\t\ttype filter hook forward priority mangle; policy accept;\n")
-	fmt.Fprintf(&b, "\t\tmeta mark and %s != 0 meta mark and %s != 0x%08x tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
-		mask, mask, netx.MarkDirect)
+	fmt.Fprintf(&b, "\t\tmeta mark and %s != 0 meta mark and %s != 0x%08x meta mark and %s != 0x%08x tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n",
+		mask, mask, netx.MarkDirect, mask, netx.MarkZapret)
 	for _, mark := range sortedMarks {
-		if mark != netx.MarkDirect {
+		if isTunnelMark(mark) {
 			fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 ct direction reply ct mark and %s == 0x%08x tcp flags syn,ack / syn,ack,rst jump %s\n",
 				mask, mark, replyMSSChain(mark))
 		}
@@ -237,9 +270,40 @@ func SetReplyMSS(mark uint32, mtu int) error {
 	return Apply(script)
 }
 
+// SetUnmatched switches only future connections. Keep the table, counters
+// of explicit sections and DNS sets intact during failover.
+func SetUnmatched(mark uint32) error {
+	rule := "counter drop"
+	if mark != 0 {
+		rule = fmt.Sprintf("meta mark set mark or 0x%08x ct mark set ct mark or 0x%08x counter return", mark, mark)
+	}
+	return Apply(fmt.Sprintf("flush chain inet %s unmatched\nadd rule inet %s unmatched %s\n", Table, Table, rule))
+}
+
+// A single nft writer can use over 15 MiB loading a large interval set.
+// Keep DNS batches, list refreshes and startup changes from competing for RAM.
+var applyMutex sync.Mutex
+
+// destroySupported caches whether the running kernel supports `nft destroy element`
+// (added in Linux 6.3; OpenWrt 23.05 uses Linux 5.15). 0=unknown, 1=yes, -1=no.
+var destroySupported atomic.Int32
+
+const (
+	nftCommandTimeout = 30 * time.Second
+	maxElementTimeout = 24 * time.Hour
+)
+
 // Apply loads the ruleset atomically.
 func Apply(script string) error {
-	command := exec.Command("nft", "-f", "-")
+	applyMutex.Lock()
+	defer applyMutex.Unlock()
+	return applyLocked(script)
+}
+
+func applyLocked(script string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), nftCommandTimeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "nft", "-f", "-")
 	command.Stdin = strings.NewReader(script)
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
@@ -249,9 +313,39 @@ func Apply(script string) error {
 	return nil
 }
 
+// applyElements applies DNS set updates, automatically falling back from
+// `destroy element` + `add element` to plain `add element` on Linux < 6.3 kernels.
+func applyElements(elements []Element, runner func(string) error) error {
+	if len(elements) == 0 {
+		return nil
+	}
+	useDestroy := destroySupported.Load() >= 0
+	err := runner(renderElementsMode(elements, useDestroy))
+	if err != nil && useDestroy && isDestroyUnsupportedError(err) {
+		destroySupported.Store(-1)
+		return runner(renderElementsMode(elements, false))
+	}
+	if err == nil && useDestroy && destroySupported.Load() == 0 {
+		destroySupported.Store(1)
+	}
+	return err
+}
+
+func isDestroyUnsupportedError(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not supported") ||
+		strings.Contains(msg, "unknown") ||
+		strings.Contains(msg, "syntax error") ||
+		strings.Contains(msg, "destroy")
+}
+
 // Delete removes the table; a missing table is not an error.
 func Delete() error {
-	_ = exec.Command("nft", "delete", "table", "inet", Table).Run()
+	applyMutex.Lock()
+	defer applyMutex.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), nftCommandTimeout)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "nft", "delete", "table", "inet", Table).Run()
 	return nil
 }
 
@@ -272,6 +366,8 @@ type Adder struct {
 	timer   *time.Timer
 	window  time.Duration
 	run     func(script string) error
+	closed  bool
+	wg      sync.WaitGroup
 }
 
 func NewAdder() *Adder {
@@ -284,13 +380,26 @@ func (a *Adder) Add(elements []Element) error {
 	}
 	done := make(chan error, 1)
 	a.mutex.Lock()
+	if a.closed {
+		a.mutex.Unlock()
+		return fmt.Errorf("nft adder closed")
+	}
 	a.pending = append(a.pending, elements...)
 	a.waiters = append(a.waiters, done)
 	if a.timer == nil {
+		a.wg.Add(1)
 		a.timer = time.AfterFunc(a.window, a.flush)
 	}
 	a.mutex.Unlock()
 	return <-done
+}
+
+// Close rejects new batches and waits for any active nft flush to complete.
+func (a *Adder) Close() {
+	a.mutex.Lock()
+	a.closed = true
+	a.mutex.Unlock()
+	a.wg.Wait()
 }
 
 func (a *Adder) flush() {
@@ -299,38 +408,85 @@ func (a *Adder) flush() {
 	waiters := a.waiters
 	a.pending = nil
 	a.waiters = nil
-	a.timer = nil
+	// Keep the timer occupied while nft runs. Answers that arrive meanwhile
+	// form one batch instead of queuing one nft process per timer window.
 	a.mutex.Unlock()
-	err := a.run(RenderElements(elements))
+	err := applyElements(elements, a.run)
+	a.mutex.Lock()
+	if len(a.pending) > 0 {
+		a.timer.Reset(0)
+		a.mutex.Unlock()
+	} else {
+		a.timer = nil
+		a.mutex.Unlock()
+		a.wg.Done()
+	}
 	for _, waiter := range waiters {
 		waiter <- err
 	}
 }
 
-// RenderElements renders `add element` statements grouped by set.
+// RenderElements renders deduplicated `destroy element` + `add element`
+// statements grouped by set.
 func RenderElements(elements []Element) string {
-	bySet := map[string][]string{}
+	return renderElementsMode(elements, true)
+}
+
+func renderElementsMode(elements []Element, useDestroy bool) string {
+	type elemKey struct {
+		set     string
+		address netip.Addr
+	}
+	seen := make(map[elemKey]int, len(elements))
+	type setEntry struct {
+		address netip.Addr
+		seconds int
+	}
+	bySet := map[string][]setEntry{}
 	var order []string
 	for _, element := range elements {
-		if _, ok := bySet[element.Set]; !ok {
-			order = append(order, element.Set)
+		timeout := element.Timeout
+		if timeout > maxElementTimeout {
+			timeout = maxElementTimeout
 		}
-		seconds := int(element.Timeout / time.Second)
+		seconds := int(timeout / time.Second)
 		if seconds < 1 {
 			seconds = 1
 		}
-		bySet[element.Set] = append(bySet[element.Set], fmt.Sprintf("%s timeout %ds", element.Address, seconds))
+		if _, ok := bySet[element.Set]; !ok {
+			order = append(order, element.Set)
+		}
+		key := elemKey{set: element.Set, address: element.Address}
+		if idx, exists := seen[key]; exists {
+			if seconds > bySet[element.Set][idx].seconds {
+				bySet[element.Set][idx].seconds = seconds
+			}
+			continue
+		}
+		seen[key] = len(bySet[element.Set])
+		bySet[element.Set] = append(bySet[element.Set], setEntry{address: element.Address, seconds: seconds})
 	}
 	// `add` leaves an existing element's timeout alone; `destroy` (which
-	// ignores missing elements) followed by `add` refreshes it in one batch.
+	// ignores missing elements on Linux >= 6.3) followed by `add` refreshes it in one batch.
 	var b strings.Builder
 	for _, set := range order {
-		addresses := make([]string, len(bySet[set]))
-		for index, entry := range bySet[set] {
-			addresses[index], _, _ = strings.Cut(entry, " ")
+		entries := bySet[set]
+		adds := make([]string, len(entries))
+		var dels []string
+		if useDestroy {
+			dels = make([]string, len(entries))
 		}
-		fmt.Fprintf(&b, "destroy element inet %s %s { %s }\n", Table, set, strings.Join(addresses, ", "))
-		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", Table, set, strings.Join(bySet[set], ", "))
+		for index, entry := range entries {
+			addr := entry.address.String()
+			adds[index] = fmt.Sprintf("%s timeout %ds", addr, entry.seconds)
+			if useDestroy {
+				dels[index] = addr
+			}
+		}
+		if useDestroy {
+			fmt.Fprintf(&b, "destroy element inet %s %s { %s }\n", Table, set, strings.Join(dels, ", "))
+		}
+		fmt.Fprintf(&b, "add element inet %s %s { %s }\n", Table, set, strings.Join(adds, ", "))
 	}
 	return b.String()
 }

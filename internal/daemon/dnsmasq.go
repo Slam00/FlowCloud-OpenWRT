@@ -14,8 +14,9 @@ const dnsmasqSection = "dhcp.@dnsmasq[0]"
 
 // dnsmasqBackup is what dnsmasq used before FlowCloud took over upstream DNS.
 type dnsmasqBackup struct {
-	Servers  []string `json:"servers"`
-	NoResolv string   `json:"noresolv"`
+	Servers       []string `json:"servers"`
+	NoResolv      string   `json:"noresolv"`
+	AppliedServer string   `json:"applied_server,omitempty"`
 }
 
 // dnsmasqServer is the server= value pointing at the proxy.
@@ -55,9 +56,26 @@ func takeOverDnsmasq(listen, backupPath string) error {
 		return nil
 	}
 	if _, statErr := os.Stat(backupPath); errors.Is(statErr, os.ErrNotExist) {
+		current.AppliedServer = server
 		data, _ := json.Marshal(current)
-		if err := os.WriteFile(backupPath, data, 0o600); err != nil {
+		tmp := backupPath + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
 			return err
+		}
+		if err := os.Rename(tmp, backupPath); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+	} else if data, readErr := os.ReadFile(backupPath); readErr == nil {
+		var saved dnsmasqBackup
+		if json.Unmarshal(data, &saved) == nil && saved.AppliedServer != server {
+			saved.AppliedServer = server
+			if updated, marshalErr := json.Marshal(saved); marshalErr == nil {
+				tmp := backupPath + ".tmp"
+				if os.WriteFile(tmp, updated, 0o600) == nil {
+					_ = os.Rename(tmp, backupPath)
+				}
+			}
 		}
 	}
 	_, _ = system.Run("uci", "-q", "delete", dnsmasqSection+".server")
@@ -85,20 +103,37 @@ func restoreDnsmasq(listen, backupPath string) error {
 		return err
 	}
 	current, _ := currentDnsmasq()
-	server := dnsmasqServer(listen)
+	expected := backup.AppliedServer
+	if expected == "" {
+		expected = dnsmasqServer(listen)
+	}
 	// Only undo our own change: another service may have taken over since.
-	if len(current.Servers) == 1 && current.Servers[0] == server {
+	if len(current.Servers) == 1 && current.Servers[0] == expected {
 		_, _ = system.Run("uci", "-q", "delete", dnsmasqSection+".server")
 		for _, value := range backup.Servers {
-			_, _ = system.Run("uci", "add_list", dnsmasqSection+".server="+value)
+			if _, err := system.Run("uci", "add_list", dnsmasqSection+".server="+value); err != nil {
+				return err
+			}
 		}
 		if backup.NoResolv == "" {
 			_, _ = system.Run("uci", "-q", "delete", dnsmasqSection+".noresolv")
 		} else {
-			_, _ = system.Run("uci", "set", dnsmasqSection+".noresolv="+backup.NoResolv)
+			if _, err := system.Run("uci", "set", dnsmasqSection+".noresolv="+backup.NoResolv); err != nil {
+				return err
+			}
 		}
-		_, _ = system.Run("uci", "commit", "dhcp")
-		_, _ = system.Run("/etc/init.d/dnsmasq", "restart")
+		if _, err := system.Run("uci", "commit", "dhcp"); err != nil {
+			return err
+		}
+		if _, err := system.Run("/etc/init.d/dnsmasq", "restart"); err != nil {
+			return err
+		}
 	}
 	return os.Remove(backupPath)
+}
+
+// reloadDnsmasqCache asks dnsmasq to flush/reload its cache after list updates
+// (best effort).
+func reloadDnsmasqCache() {
+	_, _ = system.Run("/etc/init.d/dnsmasq", "reload")
 }

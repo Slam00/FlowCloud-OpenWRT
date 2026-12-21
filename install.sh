@@ -68,13 +68,14 @@ ARCH=$(opkg print-architecture | awk '$2 != "all" && $2 != "noarch" {print $3, $
 [ -n "$ARCH" ] || die "не удалось определить архитектуру пакетов"
 echo "Архитектура: $ARCH"
 
-if ! ip link add dev fcprobe0 type amneziawg 2>/dev/null; then
+if ! ip link add dev "fcprobe$$" type amneziawg 2>/dev/null; then
 	VERSION=$(ubus call system board | jsonfilter -e '@.release.version')
 	TARGET=$(ubus call system board | jsonfilter -e '@.release.target')
 	echo
 	echo "В системе нет модуля ядра AmneziaWG. Он нужен для WARP-туннелей."
 	echo "Готовые пакеты публикует сторонний проект https://github.com/$AWG_REPO"
 	echo "для OpenWrt $VERSION ($TARGET)."
+	echo "Внимание: пакеты стороннего репозитория устанавливаются без закреплённой контрольной суммы."
 	ANSWER=y
 	if [ "$ASSUME_YES" != "1" ]; then
 		printf "Установить kmod-amneziawg и amneziawg-tools оттуда? [y/N] "
@@ -94,7 +95,7 @@ if ! ip link add dev fcprobe0 type amneziawg 2>/dev/null; then
 		;;
 	esac
 else
-	ip link del dev fcprobe0
+	ip link del dev "fcprobe$$"
 fi
 
 echo
@@ -103,7 +104,7 @@ fetch_asset "$REPO" latest "flowcloud_${ARCH}.ipk" "$TMP/flowcloud.ipk" || die "
 fetch_asset "$REPO" latest "luci-app-flowcloud_all.ipk" "$TMP/luci-app-flowcloud.ipk" || die "не удалось скачать luci-app-flowcloud"
 fetch_asset "$REPO" latest SHA256SUMS "$TMP/SHA256SUMS" || die "не удалось скачать контрольные суммы FlowCloud"
 for PKG in "flowcloud_${ARCH}.ipk:flowcloud.ipk" "luci-app-flowcloud_all.ipk:luci-app-flowcloud.ipk"; do
-	EXPECTED=$(grep " \*${PKG%%:*}\$" "$TMP/SHA256SUMS" | cut -d' ' -f1)
+	EXPECTED=$(grep -E " [ *]${PKG%%:*}\$" "$TMP/SHA256SUMS" | cut -d' ' -f1)
 	ACTUAL=$(sha256sum "$TMP/${PKG#*:}" | cut -d' ' -f1)
 	[ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "контрольная сумма ${PKG%%:*} не совпала"
 done
@@ -127,9 +128,15 @@ install_zapret2() {
 	fetch_asset bol-van/zapret2 "v${ZAPRET2_VERSION}" sha256sum.txt "$TMP/zapret2.sha256" || die "не удалось скачать контрольные суммы zapret2"
 	tar -xzf "$TMP/zapret2.tar.gz" -C "$TMP" "$NAME/binaries/$ZARCH/nfqws2" \
 		"$NAME/lua/zapret-lib.lua.gz" "$NAME/lua/zapret-antidpi.lua.gz" "$NAME/lua/zapret-auto.lua.gz"
-	EXPECTED=$(grep " $NAME/binaries/$ZARCH/nfqws2\$" "$TMP/zapret2.sha256" | cut -d' ' -f1)
-	ACTUAL=$(sha256sum "$TMP/$NAME/binaries/$ZARCH/nfqws2" | cut -d' ' -f1)
-	[ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "контрольная сумма nfqws2 не совпала"
+	for ITEM in \
+		"$NAME/binaries/$ZARCH/nfqws2" \
+		"$NAME/lua/zapret-lib.lua.gz" \
+		"$NAME/lua/zapret-antidpi.lua.gz" \
+		"$NAME/lua/zapret-auto.lua.gz"; do
+		EXPECTED=$(grep -E " [ *]${ITEM}\$" "$TMP/zapret2.sha256" | cut -d' ' -f1)
+		ACTUAL=$(sha256sum "$TMP/$ITEM" | cut -d' ' -f1)
+		[ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ] || die "контрольная сумма $ITEM не совпала"
+	done
 	opkg update >/dev/null 2>&1 || true
 	opkg install kmod-nft-queue kmod-nfnetlink-queue || die "не удалось установить kmod-nft-queue"
 	mkdir -p "$ZAPRET2_DIR/lua"
